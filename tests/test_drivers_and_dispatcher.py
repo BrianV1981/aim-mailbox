@@ -1094,3 +1094,49 @@ def test_cross_os_watcher_host_affinity_never_claims_or_quarantines_foreign_queu
         assert unread_win[0]["attempts"] == 0
         assert store2.list_inbox(win_agent, state="dead") == []
 
+
+def test_pulse_dnd_guard_skips_pre_claim_and_auto_delivers_after_ttl(tmp_path: Path) -> None:
+    import datetime as dt
+
+    marker = tmp_path / "woke.txt"
+    fake_cmd = _make_fake_cli(
+        tmp_path,
+        "fake_dnd_worker",
+        f"from pathlib import Path\nPath({str(marker)!r}).write_text('woke', encoding='utf-8')\n",
+    )
+    t0 = dt.datetime(2026, 11, 28, 15, 0, 0, tzinfo=dt.timezone.utc)
+    store = MailboxStore(tmp_path / "mb")
+    store.register_agent(
+        "live-vertical",
+        driver="command",
+        command=[str(fake_cmd)],
+        dnd=True,
+        dnd_ttl=300,
+        dnd_reason="publishing batch",
+        now=t0,
+    )
+    sent = store.send_envelope(
+        from_agent="orchestrator",
+        to_agent="live-vertical",
+        body="check status",
+        ack_required=False,
+        operator_approved=True,
+    )
+
+    # While DND is active (even in dry_run and live pulse), envelope stays in unread/ with attempts == 0
+    s_dry = pulse_mailbox(store, dry_run=True, now=t0 + dt.timedelta(seconds=60))
+    assert s_dry["dispatched"] == []
+    assert s_dry["deferred"][0]["reason"] == "DND_ACTIVE"
+
+    s_live = pulse_mailbox(store, now=t0 + dt.timedelta(seconds=120))
+    assert s_live["dispatched"] == []
+    assert s_live["deferred"][0]["reason"] == "DND_ACTIVE"
+    assert not marker.exists()
+    unread = store.list_inbox("live-vertical", state="unread")
+    assert len(unread) == 1 and unread[0]["id"] == sent["id"] and unread[0]["attempts"] == 0
+
+    # Once DND TTL expires, pulse delivers automatically without manual intervention
+    s_after = pulse_mailbox(store, now=t0 + dt.timedelta(seconds=301))
+    assert len(s_after["dispatched"]) == 1
+    assert marker.is_file()
+

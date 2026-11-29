@@ -74,16 +74,22 @@ def cmd_register(args: argparse.Namespace) -> int:
         summary_db=args.summary_db,
         allow_unapproved=args.allow_unapproved,
         dangerously_skip_permissions=args.dangerously_skip_permissions,
+        dnd=args.dnd,
+        dnd_ttl=args.dnd_ttl,
+        dnd_reason=args.dnd_reason,
     )
+    dnd_tag = " [DND]" if entry.get("dnd") else ""
     _emit(
         entry,
         args.json,
-        [f"[OK] Registered agent '{entry['agent_id']}' (driver={entry.get('driver')})."],
+        [f"[OK] Registered agent '{entry['agent_id']}' (driver={entry.get('driver')}){dnd_tag}."],
     )
     return 0
 
 
 def cmd_agents(args: argparse.Namespace) -> int:
+    from .store import is_agent_dnd
+
     store = _resolve_store(args)
     agents = store.load_agents()
     if args.json:
@@ -99,7 +105,12 @@ def cmd_agents(args: argparse.Namespace) -> int:
             sid = "auto(cwd)"
         sid = sid or "-"
         cwd = cfg.get("cwd") or "-"
-        print(f"{aid:<22} driver={drv:<20} target={sid} cwd={cwd}")
+        dnd_active, _ = is_agent_dnd(cfg)
+        dnd_suffix = ""
+        if dnd_active:
+            until = cfg.get("dnd_until")
+            dnd_suffix = f" [DND until {until}]" if until else " [DND]"
+        print(f"{aid:<22} driver={drv:<20} target={sid} cwd={cwd}{dnd_suffix}")
     return 0
 
 
@@ -108,6 +119,7 @@ def _evaluate_wake_exit_code(
     target_agent: str,
     *,
     allow_deferred: bool = False,
+    target_message_id: str | None = None,
 ) -> int:
     if not wake_summary:
         return 0
@@ -117,7 +129,12 @@ def _evaluate_wake_exit_code(
         return 1
     deferred = wake_summary.get("deferred") or []
     skipped = wake_summary.get("skipped") or []
-    approval_blocked = [d for d in deferred if d.get("reason") == "OPERATOR_APPROVAL_REQUIRED"]
+    approval_blocked = [
+        d
+        for d in deferred
+        if d.get("reason") == "OPERATOR_APPROVAL_REQUIRED"
+        and (target_message_id is None or d.get("message_id") == target_message_id)
+    ]
     remote_skipped = [
         s for s in skipped if s.get("reason") in ("HOST_MISMATCH", "SIDECAR_CONTEXT_REQUIRED")
     ]
@@ -154,8 +171,16 @@ def _evaluate_wake_exit_code(
     elif wake_summary.get("quarantined"):
         reason = f"envelope for '{target_agent}' was quarantined"
     elif deferred:
-        reasons = ", ".join(str(d.get("reason") or "DEFERRED") for d in deferred)
-        reason = f"wake for '{target_agent}' was deferred ({reasons}); pass --allow-deferred if a watcher is active"
+        dnd_blocked = [d for d in deferred if d.get("reason") == "DND_ACTIVE"]
+        if dnd_blocked:
+            detail = str(dnd_blocked[0].get("detail") or "Do-Not-Disturb active")
+            reason = (
+                f"target agent '{target_agent}' has Do-Not-Disturb enabled (DND_ACTIVE: {detail}); "
+                "omit --wake or pass --allow-deferred to queue without waking"
+            )
+        else:
+            reasons = ", ".join(str(d.get("reason") or "DEFERRED") for d in deferred)
+            reason = f"wake for '{target_agent}' was deferred ({reasons}); pass --allow-deferred if a watcher is active"
     else:
         reason = f"no wake driver dispatched for '{target_agent}'"
     print(f"[WAKE_FAIL] {reason}.", file=sys.stderr)
@@ -198,7 +223,12 @@ def cmd_send(args: argparse.Namespace) -> int:
             ),
         ],
     )
-    return _evaluate_wake_exit_code(wake_summary, sent["to"], allow_deferred=args.allow_deferred)
+    return _evaluate_wake_exit_code(
+        wake_summary,
+        sent["to"],
+        allow_deferred=args.allow_deferred,
+        target_message_id=str(sent["id"]),
+    )
 
 
 def cmd_inbox(args: argparse.Namespace) -> int:
@@ -301,7 +331,12 @@ def cmd_reply(args: argparse.Namespace) -> int:
         args.json,
         [f"[REPLIED] id={sent['id']} thread={sent['thread_id']} from={sent['from']} -> to={sent['to']} (hop={sent['hop_count']}/{sent['max_hops']})"],
     )
-    return _evaluate_wake_exit_code(wake_summary, sent["to"], allow_deferred=args.allow_deferred)
+    return _evaluate_wake_exit_code(
+        wake_summary,
+        sent["to"],
+        allow_deferred=args.allow_deferred,
+        target_message_id=str(sent["id"]),
+    )
 
 
 def cmd_ack(args: argparse.Namespace) -> int:
@@ -624,6 +659,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Alias for --dangerously-skip-permissions",
     )
     p_reg.add_argument("--unregister", action="store_true", help="Remove agent from registry")
+    p_reg.add_argument(
+        "--dnd",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable (--dnd) or clear (--no-dnd) mechanical Do-Not-Disturb wake guard",
+    )
+    p_reg.add_argument("--dnd-ttl", type=float, default=None, help="Optional DND duration in seconds (auto-expires)")
+    p_reg.add_argument("--dnd-reason", default=None, help="Optional human reason shown while DND is active")
     p_reg.add_argument("--json", action="store_true", help="Emit JSON output")
 
     p_agents = sub.add_parser("agents", parents=[common], help="List registered agents and drivers")

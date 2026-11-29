@@ -250,6 +250,32 @@ def generate_message_id(now: dt.datetime | None = None) -> str:
     return f"{ts}_{uuid.uuid4().hex[:8]}"
 
 
+def is_agent_dnd(
+    agent_cfg: dict[str, Any] | None,
+    *,
+    now: dt.datetime | None = None,
+) -> tuple[bool, str | None]:
+    """Return `(True, detail)` when an agent's mechanical Do-Not-Disturb guard is active and unexpired."""
+    if not agent_cfg or not bool(agent_cfg.get("dnd", False)):
+        return False, None
+    ref_now = now or utc_now()
+    raw_until = agent_cfg.get("dnd_until")
+    if raw_until:
+        try:
+            until_dt = parse_utc_iso(str(raw_until))
+            if ref_now >= until_dt:
+                return False, None
+        except ValueError:
+            pass
+    reason = str(agent_cfg.get("dnd_reason") or "").strip()
+    parts = ["Do-Not-Disturb active"]
+    if reason:
+        parts.append(f"({reason})")
+    if raw_until:
+        parts.append(f"until {raw_until}")
+    return True, " ".join(parts)
+
+
 class MailboxStore:
     """Lock-free Maildir JSON store safe across Linux, macOS, native Windows 11 NTFS, and WSL2 /mnt/c."""
 
@@ -360,9 +386,24 @@ class MailboxStore:
         summary_db: str | None = None,
         allow_unapproved: bool | None = None,
         dangerously_skip_permissions: bool | None = None,
+        dnd: bool | None = None,
+        dnd_ttl: float | None = None,
+        dnd_reason: str | None = None,
+        now: dt.datetime | None = None,
     ) -> dict[str, Any]:
         if clear_session_id and session_id is not None:
             raise MailboxError("Cannot combine --session-id and --clear-session-id.")
+        if dnd is False and (dnd_ttl is not None or dnd_reason is not None):
+            raise MailboxError("Cannot combine --no-dnd with --dnd-ttl or --dnd-reason.")
+        if dnd_ttl is not None:
+            ttl_val = float(dnd_ttl)
+            if ttl_val <= 0:
+                raise MailboxError("--dnd-ttl must be positive seconds.")
+        clean_dnd_reason: str | None = None
+        if dnd_reason is not None:
+            clean_dnd_reason = str(dnd_reason).strip()
+            if len(clean_dnd_reason) > 200 or any(ord(ch) < 32 or ord(ch) == 127 for ch in clean_dnd_reason):
+                raise MailboxError("Invalid --dnd-reason: must be <= 200 printable characters.")
         self.ensure_root()
         aid = validate_agent_id(agent_id)
         self.ensure_agent_box(aid)
@@ -393,7 +434,26 @@ class MailboxStore:
                 entry["allow_unapproved"] = bool(allow_unapproved)
             if dangerously_skip_permissions is not None:
                 entry["dangerously_skip_permissions"] = bool(dangerously_skip_permissions)
-            entry["updated_at"] = utc_iso()
+            eff_dnd = dnd
+            if eff_dnd is None and (dnd_ttl is not None or clean_dnd_reason is not None):
+                eff_dnd = True
+            ref_now = now or utc_now()
+            if eff_dnd is True:
+                entry["dnd"] = True
+                if dnd_ttl is not None:
+                    entry["dnd_until"] = utc_iso(ref_now + dt.timedelta(seconds=float(dnd_ttl)))
+                else:
+                    entry.pop("dnd_until", None)
+                if clean_dnd_reason is not None:
+                    if clean_dnd_reason:
+                        entry["dnd_reason"] = clean_dnd_reason
+                    else:
+                        entry.pop("dnd_reason", None)
+            elif eff_dnd is False:
+                entry.pop("dnd", None)
+                entry.pop("dnd_until", None)
+                entry.pop("dnd_reason", None)
+            entry["updated_at"] = utc_iso(ref_now)
             agents[aid] = entry
             write_json_atomic(self.agents_file, {"schema_version": 1, "agents": agents})
             return entry

@@ -871,3 +871,65 @@ def test_amail_alias_parity_and_canonical_skill_bundle(tmp_path: Path) -> None:
     install_hooks(harness="codex", agent_id="w-amail", config_dir=codex_cfg, aim_bin="amail")
     un_res = uninstall_hooks(harness="codex", agent_id="w-amail", config_dir=codex_cfg)
     assert un_res["uninstalled"] is True
+
+
+def test_cli_dnd_wake_fail_closed_allow_deferred_and_unmute_e2e(tmp_path: Path) -> None:
+    mb = str(tmp_path / "mb")
+    ran_flag = tmp_path / "dnd_ran.txt"
+    cmd_spec = json.dumps(
+        [sys.executable, "-c", f"from pathlib import Path; Path({str(ran_flag)!r}).write_text('ran', encoding='utf-8')"]
+    )
+    r_reg = _run_cli(
+        "register", "prod-vertical",
+        "--driver", "command",
+        "--command-json", cmd_spec,
+        "--dnd",
+        "--dnd-reason", "mid-batch",
+        "--mailbox-dir", mb,
+    )
+    assert r_reg.returncode == 0
+    assert "[DND]" in r_reg.stdout
+
+    r_agents = _run_cli("agents", "--mailbox-dir", mb)
+    assert r_agents.returncode == 0
+    assert "[DND]" in r_agents.stdout
+
+    # 1. send --wake fails closed (rc=2) with DND_ACTIVE and never executes command
+    r_wake_fail = _run_cli(
+        "send", "--mailbox-dir", mb,
+        "--from", "lead", "--to", "prod-vertical",
+        "--body", "do not wake me",
+        "--operator-approved", "--wake",
+    )
+    assert r_wake_fail.returncode == 2
+    assert "DND_ACTIVE" in r_wake_fail.stderr
+    assert "mid-batch" in r_wake_fail.stderr
+    assert not ran_flag.exists()
+
+    # 2. --allow-deferred WITHOUT --operator-approved still fails closed (rc=2)
+    r_unapp = _run_cli(
+        "send", "--mailbox-dir", mb,
+        "--from", "lead", "--to", "prod-vertical",
+        "--body", "missing approval",
+        "--wake", "--allow-deferred",
+    )
+    assert r_unapp.returncode == 2
+    assert "--operator-approved" in r_unapp.stderr
+
+    # 3. --operator-approved --wake --allow-deferred queues safely (rc=0) without waking
+    r_defer_ok = _run_cli(
+        "send", "--mailbox-dir", mb,
+        "--from", "lead", "--to", "prod-vertical",
+        "--body", "queued safely",
+        "--operator-approved", "--wake", "--allow-deferred",
+    )
+    assert r_defer_ok.returncode == 0
+    assert not ran_flag.exists()
+
+    # 4. Clearing --no-dnd allows pulse to deliver queued messages cleanly
+    r_unmute = _run_cli("register", "prod-vertical", "--no-dnd", "--mailbox-dir", mb)
+    assert r_unmute.returncode == 0
+    assert "[DND]" not in _run_cli("agents", "--mailbox-dir", mb).stdout
+    r_pulse = _run_cli("pulse", "--agent", "prod-vertical", "--mailbox-dir", mb)
+    assert r_pulse.returncode == 0
+    assert ran_flag.is_file()

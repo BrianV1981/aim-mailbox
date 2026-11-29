@@ -552,3 +552,44 @@ def test_priority_and_coalesce_key_schema_and_v012_backcompat(tmp_path: Path) ->
     rep = store.reply_message("worker", urgent["id"], body="acknowledged stop", priority="low", coalesce_key="ack:stop")
     assert rep["priority"] == "low"
     assert rep["coalesce_key"] == "ack:stop"
+
+
+def test_agent_dnd_registration_ttl_expiry_and_validation(tmp_path: Path) -> None:
+    import datetime as dt
+    from aim_mailbox.store import is_agent_dnd
+
+    store = MailboxStore(tmp_path / "mb")
+    t0 = dt.datetime(2026, 11, 28, 12, 0, 0, tzinfo=dt.timezone.utc)
+
+    # 1. Invalid combinations rejected cleanly
+    with pytest.raises(MailboxError):
+        store.register_agent("worker", dnd=False, dnd_ttl=60)
+    with pytest.raises(MailboxError):
+        store.register_agent("worker", dnd=True, dnd_ttl=0)
+    with pytest.raises(MailboxError):
+        store.register_agent("worker", dnd_reason="bad\ncontrol")
+
+    # 2. --dnd-ttl implies dnd=True and auto-expires at t0 + ttl
+    cfg_ttl = store.register_agent("worker", driver="command", command=["echo"], dnd_ttl=120, dnd_reason="batch drip", now=t0)
+    assert cfg_ttl["dnd"] is True
+    assert cfg_ttl["dnd_reason"] == "batch drip"
+    assert "dnd_until" in cfg_ttl
+
+    active_mid, detail_mid = is_agent_dnd(cfg_ttl, now=t0 + dt.timedelta(seconds=60))
+    assert active_mid is True
+    assert detail_mid is not None and "batch drip" in detail_mid and "until" in detail_mid
+
+    active_after, detail_after = is_agent_dnd(cfg_ttl, now=t0 + dt.timedelta(seconds=120))
+    assert active_after is False and detail_after is None
+
+    # 3. Indefinite --dnd clears stale dnd_until; --no-dnd clears all dnd fields
+    cfg_indef = store.register_agent("worker", dnd=True, now=t0 + dt.timedelta(seconds=200))
+    assert cfg_indef["dnd"] is True
+    assert "dnd_until" not in cfg_indef
+    assert is_agent_dnd(cfg_indef, now=t0 + dt.timedelta(days=7))[0] is True
+
+    cfg_clear = store.register_agent("worker", dnd=False, now=t0 + dt.timedelta(seconds=210))
+    assert "dnd" not in cfg_clear
+    assert "dnd_until" not in cfg_clear
+    assert "dnd_reason" not in cfg_clear
+    assert is_agent_dnd(cfg_clear)[0] is False

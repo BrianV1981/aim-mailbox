@@ -9,6 +9,7 @@ from .drivers import ASYNC_WAKE_DRIVERS, check_driver_host_affinity, dispatch_wa
 from .store import (
     PRIORITY_RANK,
     MailboxStore,
+    is_agent_dnd,
     parse_utc_iso,
     utc_now,
     validate_agent_id,
@@ -144,6 +145,48 @@ def pulse_mailbox(
                         }
                     )
                     continue
+
+            dnd_active, dnd_detail = is_agent_dnd(cfg, now=ref_now)
+            if dnd_active:
+                unread_dnd = store.list_inbox(aid, state="unread")
+                dnd_valid_ids: list[str] = []
+                for env in unread_dnd:
+                    hop_count = int(env.get("hop_count", 0))
+                    max_hops = int(env.get("max_hops", 1))
+                    if hop_count > max_hops:
+                        if not dry_run:
+                            store.quarantine_message(
+                                aid,
+                                str(env["id"]),
+                                reason=f"MAX_HOPS_EXCEEDED ({hop_count} > {max_hops})",
+                            )
+                        summary["quarantined"].append(
+                            {"agent_id": aid, "message_id": env["id"], "reason": "MAX_HOPS_EXCEEDED"}
+                        )
+                        continue
+                    is_initial = hop_count == 0 and env.get("in_reply_to") is None
+                    approved = bool(env.get("operator_approved", False)) or bool(cfg.get("allow_unapproved", False))
+                    if is_initial and not approved:
+                        summary["deferred"].append(
+                            {
+                                "agent_id": aid,
+                                "message_id": env["id"],
+                                "reason": "OPERATOR_APPROVAL_REQUIRED",
+                            }
+                        )
+                        continue
+                    dnd_valid_ids.append(str(env["id"]))
+                if dnd_valid_ids or agent_id:
+                    summary["deferred"].append(
+                        {
+                            "agent_id": aid,
+                            "driver": driver,
+                            "message_ids": dnd_valid_ids,
+                            "reason": "DND_ACTIVE",
+                            "detail": dnd_detail or "Do-Not-Disturb active",
+                        }
+                    )
+                continue
 
             store.reclaim_expired_claims(aid, lease_seconds=lease_seconds)
 
