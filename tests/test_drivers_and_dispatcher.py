@@ -1838,7 +1838,7 @@ def test_codex_desktop_session_resolution_extended_win_paths_and_dispatch(
     )
     uid_archived = "01a22600-0000-7000-8000-000000000001"
     uid_older = "01a22600-0000-7000-8000-000000000002"
-    uid_latest = "01a2265f-2456-7321-aed9-8592fe11eee9"
+    uid_latest = "01a22600-0000-7000-8000-000000000003"
     # Codex Desktop on Windows stores extended-length `\\?\C:\...` paths in state_5.sqlite!
     conn.execute("INSERT INTO projects VALUES ('proj-codex', 'codex', 1)")
     conn.execute("INSERT INTO project_roots VALUES ('proj-codex', 0, 'C:\\Projects\\codex-ws')")

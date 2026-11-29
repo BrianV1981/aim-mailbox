@@ -582,6 +582,7 @@ def _discover_codex_home_candidates(
     if summary_db:
         s_local = _translate_local_bridge_path(os.path.expanduser(str(summary_db).strip()))
         _add(os.path.dirname(s_local))
+        return out
 
     env_codex = os.environ.get("CODEX_HOME", "").strip()
     if env_codex:
