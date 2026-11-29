@@ -1945,6 +1945,34 @@ def test_codex_desktop_session_resolution_extended_win_paths_and_dispatch(
     health_ready = inspect_fleet_health(store)
     assert health_ready["agents"]["codex"]["status"] == "READY"
 
+    # 4. Uncheckpointed WAL session (present in sessions/YYYY/MM/DD/rollout-*.jsonl before SQLite checkpoint)
+    #    still resolves cleanly over 9P while respecting archived_ids from state_5.sqlite!
+    uid_rollout_only = "01a22600-0000-7000-8000-000000000099"
+    rollout_dir = codex_home / "sessions" / "2026" / "11" / "29"
+    rollout_dir.mkdir(parents=True)
+    rollout_jsonl = rollout_dir / f"rollout-2026-11-29T03-14-59-{uid_rollout_only}.jsonl"
+    rollout_jsonl.write_text(
+        json.dumps(
+            {
+                "type": "session_meta",
+                "payload": {
+                    "id": uid_rollout_only,
+                    "cwd": r"C:\Projects\uncheckpointed-ws",
+                    "runtime_workspace_roots": [r"C:\Projects\uncheckpointed-ws"],
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    # Archived rollout in same folder must still be ignored
+    archived_jsonl = rollout_dir / f"rollout-2026-11-29T03-59-59-{uid_archived}.jsonl"
+    archived_jsonl.write_text(
+        json.dumps({"type": "session_meta", "payload": {"id": uid_archived, "cwd": r"C:\Projects\uncheckpointed-ws"}}) + "\n",
+        encoding="utf-8",
+    )
+    assert resolve_latest_codex_session("/mnt/c/Projects/uncheckpointed-ws", summary_db=str(state_db)) == uid_rollout_only
+
 
 def test_mcp_stdio_server_confinement_and_framing(tmp_path: Path) -> None:
     import io

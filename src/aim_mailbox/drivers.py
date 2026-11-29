@@ -644,6 +644,156 @@ def _discover_codex_state_dbs(
     return dbs
 
 
+def _query_codex_db_threads(
+    db_file: str,
+) -> tuple[list[tuple[str, str, str, str, str, int]], dict[str, set[str]], set[str]]:
+    """
+    Read `(non_archived_rows, proj_roots, archived_ids)` from a Codex `state_*.sqlite` file.
+    Falls back to `?mode=ro&immutable=1` when `conn.execute()` hits WSL2 `9P` `-shm` `disk I/O error`.
+    """
+    last_err: Exception | None = None
+    for immutable in (False, True):
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(_to_sqlite_ro_uri(db_file, immutable=immutable), uri=True, timeout=3.0)
+            t_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(threads)").fetchall()}
+            if "id" not in t_cols or "cwd" not in t_cols:
+                return [], {}, set()
+
+            proj_roots: dict[str, set[str]] = {}
+            pr_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(project_roots)").fetchall()}
+            if "project_id" in pr_cols and "path" in pr_cols:
+                for pid, ppath in conn.execute("SELECT project_id, path FROM project_roots").fetchall():
+                    if pid and ppath:
+                        proj_roots.setdefault(str(pid), set()).add(_normalize_workspace_key(str(ppath)))
+
+            sel_name = "name" if "name" in t_cols else "NULL"
+            sel_title = "title" if "title" in t_cols else "NULL"
+            sel_proj = "project_id" if "project_id" in t_cols else "NULL"
+            sel_arch = "COALESCE(archived, 0)" if "archived" in t_cols else "0"
+            if "updated_at_ms" in t_cols and "updated_at" in t_cols:
+                ts_expr = "COALESCE(updated_at_ms, updated_at * 1000, 0)"
+            elif "updated_at_ms" in t_cols:
+                ts_expr = "COALESCE(updated_at_ms, 0)"
+            elif "updated_at" in t_cols:
+                ts_expr = "COALESCE(updated_at * 1000, 0)"
+            else:
+                ts_expr = "0"
+
+            raw_rows = conn.execute(
+                f"SELECT id, cwd, {sel_name}, {sel_title}, {sel_proj}, {sel_arch}, {ts_expr} "
+                f"FROM threads ORDER BY {ts_expr} DESC, rowid DESC"
+            ).fetchall()
+
+            active_rows: list[tuple[str, str, str, str, str, int]] = []
+            archived_ids: set[str] = set()
+            for r in raw_rows:
+                rid = str(r[0] or "").strip()
+                if not rid:
+                    continue
+                if int(r[5] or 0) != 0:
+                    archived_ids.add(rid.lower())
+                    continue
+                active_rows.append(
+                    (
+                        rid,
+                        str(r[1] or "").strip(),
+                        str(r[2] or "").strip(),
+                        str(r[3] or "").strip(),
+                        str(r[4] or "").strip(),
+                        int(r[6] or 0),
+                    )
+                )
+            return active_rows, proj_roots, archived_ids
+        except sqlite3.OperationalError as exc:
+            last_err = exc
+            continue
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+    if last_err is not None:
+        raise last_err
+    return [], {}, set()
+
+
+def _scan_codex_rollout_sessions(
+    codex_homes: list[str],
+    *,
+    archived_ids: set[str],
+    max_files: int = 60,
+) -> list[tuple[str, set[str], int]]:
+    """
+    Scan `<codex_home>/sessions/YYYY/MM/DD/rollout-*.jsonl` first-line `session_meta` headers.
+    Bypasses SQLite WAL completely when reading uncheckpointed Windows sessions across WSL2 `/mnt/c` (`9P`).
+    """
+    results: list[tuple[str, set[str], int]] = []
+    inspected = 0
+    for c_home in codex_homes:
+        sess_root = os.path.join(c_home, "sessions")
+        if not os.path.isdir(sess_root):
+            continue
+        try:
+            years = sorted((e.name for e in os.scandir(sess_root) if e.is_dir()), reverse=True)
+        except OSError:
+            continue
+        for yr in years:
+            yr_dir = os.path.join(sess_root, yr)
+            try:
+                months = sorted((e.name for e in os.scandir(yr_dir) if e.is_dir()), reverse=True)
+            except OSError:
+                continue
+            for mo in months:
+                mo_dir = os.path.join(yr_dir, mo)
+                try:
+                    days = sorted((e.name for e in os.scandir(mo_dir) if e.is_dir()), reverse=True)
+                except OSError:
+                    continue
+                for dy in days:
+                    dy_dir = os.path.join(mo_dir, dy)
+                    file_entries: list[tuple[int, str]] = []
+                    try:
+                        with os.scandir(dy_dir) as it:
+                            for entry in it:
+                                if entry.name.endswith(".jsonl") and entry.is_file():
+                                    st = entry.stat()
+                                    file_entries.append((int(st.st_mtime_ns // 1_000_000), entry.path))
+                    except OSError:
+                        continue
+                    for mtime_ms, fpath in sorted(file_entries, key=lambda x: (x[0], x[1]), reverse=True):
+                        inspected += 1
+                        if inspected > max_files:
+                            return results
+                        try:
+                            with open(fpath, "r", encoding="utf-8", errors="replace") as fh:
+                                first_line = fh.readline(16384).strip()
+                            if not first_line.startswith("{"):
+                                continue
+                            meta = json.loads(first_line)
+                            payload = meta.get("payload") if isinstance(meta.get("payload"), dict) else meta
+                            if not isinstance(payload, dict):
+                                continue
+                            sid = str(payload.get("id") or payload.get("session_id") or "").strip()
+                            if not sid or sid.lower() in archived_ids:
+                                continue
+                            ws_keys: set[str] = set()
+                            raw_cwd = str(payload.get("cwd") or "").strip()
+                            if raw_cwd:
+                                ws_keys.add(_normalize_workspace_key(raw_cwd))
+                            roots = payload.get("runtime_workspace_roots")
+                            if isinstance(roots, list):
+                                for rt in roots:
+                                    if isinstance(rt, str) and rt.strip():
+                                        ws_keys.add(_normalize_workspace_key(rt))
+                            ws_keys.discard("")
+                            results.append((sid, ws_keys, mtime_ms))
+                        except (OSError, json.JSONDecodeError):
+                            continue
+    return results
+
+
 def resolve_latest_codex_session(
     cwd: str,
     *,
@@ -666,72 +816,68 @@ def resolve_latest_codex_session(
     )
     db_candidates = _discover_codex_state_dbs(codex_homes, summary_db=summary_db)
 
+    archived_ids: set[str] = set()
+    best_match: tuple[int, str] | None = None
+
     for db_file in db_candidates:
-        for attempt in range(3):
+        for attempt in range(2):
             try:
-                conn = _connect_sqlite_ro(db_file)
-                try:
-                    t_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(threads)").fetchall()}
-                    if "id" not in t_cols or "cwd" not in t_cols:
-                        break
-
-                    proj_roots: dict[str, set[str]] = {}
-                    pr_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(project_roots)").fetchall()}
-                    if "project_id" in pr_cols and "path" in pr_cols:
-                        for pid, ppath in conn.execute("SELECT project_id, path FROM project_roots").fetchall():
-                            if pid and ppath:
-                                proj_roots.setdefault(str(pid), set()).add(_normalize_workspace_key(str(ppath)))
-
-                    sel_name = "name" if "name" in t_cols else "NULL"
-                    sel_title = "title" if "title" in t_cols else "NULL"
-                    sel_proj = "project_id" if "project_id" in t_cols else "NULL"
-                    where_sql = " WHERE COALESCE(archived, 0) = 0" if "archived" in t_cols else ""
-                    if "updated_at_ms" in t_cols and "updated_at" in t_cols:
-                        order_sql = "COALESCE(updated_at_ms, updated_at * 1000, 0) DESC, rowid DESC"
-                    elif "updated_at_ms" in t_cols:
-                        order_sql = "COALESCE(updated_at_ms, 0) DESC, rowid DESC"
-                    elif "updated_at" in t_cols:
-                        order_sql = "COALESCE(updated_at, 0) DESC, rowid DESC"
-                    else:
-                        order_sql = "rowid DESC"
-
-                    rows = conn.execute(
-                        f"SELECT id, cwd, {sel_name}, {sel_title}, {sel_proj} FROM threads{where_sql} ORDER BY {order_sql}"
-                    ).fetchall()
-                finally:
-                    conn.close()
-
+                rows, proj_roots, db_archived = _query_codex_db_threads(db_file)
+                archived_ids.update(db_archived)
                 if clean_sid:
                     sid_low = clean_sid.lower()
-                    for row in rows:
-                        r_id = str(row[0] or "").strip()
-                        r_name = str(row[2] or "").strip()
-                        r_title = str(row[3] or "").strip()
-                        if not r_id:
-                            continue
+                    for r_id, _, r_name, r_title, _, r_ts in rows:
                         if r_id.lower() == sid_low or (r_name and r_name.lower() == sid_low) or (r_title and r_title.lower() == sid_low):
-                            return validate_session_id(r_id)
+                            valid_id = validate_session_id(r_id)
+                            if best_match is None or r_ts > best_match[0]:
+                                best_match = (r_ts, valid_id)
+                            break
                 elif target_key:
-                    for row in rows:
-                        r_id = str(row[0] or "").strip()
-                        r_cwd = str(row[1] or "").strip()
-                        r_proj = str(row[4] or "").strip()
-                        if not r_id:
-                            continue
+                    for r_id, r_cwd, _, _, r_proj, r_ts in rows:
                         if (r_cwd and _normalize_workspace_key(r_cwd) == target_key) or (
                             r_proj and target_key in proj_roots.get(r_proj, set())
                         ):
-                            return validate_session_id(r_id)
+                            valid_id = validate_session_id(r_id)
+                            if best_match is None or r_ts > best_match[0]:
+                                best_match = (r_ts, valid_id)
+                            break
                 break
             except sqlite3.OperationalError:
-                if attempt + 1 < 3:
-                    time.sleep(0.03)
+                if attempt == 0:
+                    time.sleep(0.02)
                     continue
                 break
             except (sqlite3.Error, MailboxError):
                 break
 
-    if clean_sid and _UUID_STRICT_RE.match(clean_sid) and not db_candidates:
+    # Also check append-only `sessions/YYYY/MM/DD/rollout-*.jsonl` headers so uncheckpointed
+    # Windows SQLite WAL sessions resolve over WSL2 `/mnt/<drive>` (`9P`) with zero WAL locks.
+    rollout_sessions = _scan_codex_rollout_sessions(codex_homes, archived_ids=archived_ids)
+    if clean_sid:
+        sid_low = clean_sid.lower()
+        for r_sid, _, mtime_ms in rollout_sessions:
+            if r_sid.lower() == sid_low:
+                try:
+                    valid_id = validate_session_id(r_sid)
+                except MailboxError:
+                    continue
+                if best_match is None or mtime_ms > best_match[0]:
+                    best_match = (mtime_ms, valid_id)
+                break
+    elif target_key:
+        for r_sid, ws_keys, mtime_ms in rollout_sessions:
+            if target_key in ws_keys:
+                try:
+                    valid_id = validate_session_id(r_sid)
+                except MailboxError:
+                    continue
+                if best_match is None or mtime_ms > best_match[0]:
+                    best_match = (mtime_ms, valid_id)
+                break
+
+    if best_match is not None:
+        return best_match[1]
+    if clean_sid and clean_sid.lower() not in archived_ids and _UUID_STRICT_RE.match(clean_sid) and not db_candidates:
         return validate_session_id(clean_sid)
     return None
 
