@@ -131,7 +131,7 @@ def cmd_agents(args: argparse.Namespace) -> int:
     for aid, cfg in sorted(agents.items()):
         drv = str(cfg.get("driver", "none"))
         sid = cfg.get("session_id") or cfg.get("tmux_session") or cfg.get("http_url")
-        if not sid and drv in ("agy-desktop-sidecar", "agy-cli", "dsh-desktop") and cfg.get("cwd"):
+        if not sid and drv in ("agy-desktop-sidecar", "agy-cli", "dsh-desktop", "codex-desktop") and cfg.get("cwd"):
             sid = "auto(cwd)"
         sid = sid or "-"
         cwd = cfg.get("cwd") or "-"
@@ -169,6 +169,7 @@ def _evaluate_wake_exit_code(
         "HOST_MISMATCH",
         "SIDECAR_CONTEXT_REQUIRED",
         "DSH_BRIDGE_UNAVAILABLE",
+        "CODEX_DESKTOP_UNAVAILABLE",
         "WSL_TMUX_SESSION_OFFLINE",
     )
     remote_skipped = [
@@ -205,6 +206,12 @@ def _evaluate_wake_exit_code(
                 f"target agent '{target_agent}' requires active DeepSeek Harness Desktop bridge "
                 f"({skip_reason}: {skip_detail or 'no active _dsh_heartbeat.json'}); "
                 "omit --wake or pass --allow-deferred to queue until DeepSeek Harness opens"
+            )
+        elif skip_reason == "CODEX_DESKTOP_UNAVAILABLE":
+            reason = (
+                f"target agent '{target_agent}' Codex Desktop session is unavailable "
+                f"({skip_reason}: {skip_detail or 'no active Codex thread'}); "
+                "send one initial message in Codex Desktop or pass --allow-deferred to queue"
             )
         elif skip_reason == "WSL_TMUX_SESSION_OFFLINE":
             reason = (
@@ -743,7 +750,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.add_argument(
         "--allow-deferred",
         action="store_true",
-        help="Treat DND_ACTIVE, BUSY_DEFERRED, AGENT_LOCK_HELD, LOW_PRIORITY_BATCH_WINDOW, and cross-OS skips (HOST_MISMATCH/SIDECAR_CONTEXT_REQUIRED/DSH_BRIDGE_UNAVAILABLE) as exit 0 on --wake",
+        help="Treat DND_ACTIVE, BUSY_DEFERRED, AGENT_LOCK_HELD, LOW_PRIORITY_BATCH_WINDOW, and cross-OS skips (HOST_MISMATCH/SIDECAR_CONTEXT_REQUIRED/DSH_BRIDGE_UNAVAILABLE/CODEX_DESKTOP_UNAVAILABLE/WSL_TMUX_SESSION_OFFLINE) as exit 0 on --wake",
     )
     p_send.add_argument("--json", action="store_true", help="Emit JSON output")
 
@@ -784,7 +791,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_reply.add_argument(
         "--allow-deferred",
         action="store_true",
-        help="Treat DND_ACTIVE, BUSY_DEFERRED, AGENT_LOCK_HELD, LOW_PRIORITY_BATCH_WINDOW, and cross-OS skips (HOST_MISMATCH/SIDECAR_CONTEXT_REQUIRED/DSH_BRIDGE_UNAVAILABLE) as exit 0 on --wake",
+        help="Treat DND_ACTIVE, BUSY_DEFERRED, AGENT_LOCK_HELD, LOW_PRIORITY_BATCH_WINDOW, and cross-OS skips (HOST_MISMATCH/SIDECAR_CONTEXT_REQUIRED/DSH_BRIDGE_UNAVAILABLE/CODEX_DESKTOP_UNAVAILABLE/WSL_TMUX_SESSION_OFFLINE) as exit 0 on --wake",
     )
     p_reply.add_argument("--json", action="store_true", help="Emit JSON output")
 

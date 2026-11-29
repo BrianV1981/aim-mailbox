@@ -34,6 +34,7 @@ DRIVER_NAMES = (
     "none",
     "agy-desktop-sidecar",
     "dsh-desktop",
+    "codex-desktop",
     "agy-cli",
     "opencode-http",
     "grok-cli",
@@ -42,7 +43,9 @@ DRIVER_NAMES = (
     "tmux",
     "command",
 )
-ASYNC_WAKE_DRIVERS = frozenset({"agy-desktop-sidecar", "dsh-desktop", "tmux", "vscode-chat", "command"})
+ASYNC_WAKE_DRIVERS = frozenset(
+    {"agy-desktop-sidecar", "dsh-desktop", "codex-desktop", "tmux", "vscode-chat", "command"}
+)
 
 
 def build_wake_prompt(
@@ -59,11 +62,12 @@ def build_wake_prompt(
     senders = ", ".join(safe_senders)
     count = len(envelopes)
     urgent_tag = "[URGENT]" if any(str(e.get("priority") or "normal").lower() == "urgent" for e in envelopes) else ""
-    if driver == "dsh-desktop":
+    if driver in ("dsh-desktop", "codex-desktop"):
+        tool_label = "aim_mail MCP tool" if driver == "codex-desktop" else "aim_mail tool"
         return (
             f"[AIM-MAILBOX WAKEUP]{urgent_tag} Agent '{safe_agent}' has {count} pending message(s) "
             f"from {senders} (id: {ids}). "
-            f"Call the `aim_mail` tool (`{{\"subcommand\": \"inbox\", \"args\": [\"{safe_agent}\", \"--state\", \"active\"]}}`), "
+            f"Call the `{tool_label.split()[0]}` {' '.join(tool_label.split()[1:])} (`{{\"subcommand\": \"inbox\", \"args\": [\"{safe_agent}\", \"--state\", \"active\"]}}`), "
             f"read each message (`{{\"subcommand\": \"read\", \"args\": [\"{safe_agent}\", \"<id>\"]}}`), "
             f"complete authorized tasks, and acknowledge (`reply` or `ack`)."
         )
@@ -113,9 +117,21 @@ def _to_wsl_mnt_path(raw_path: str) -> str:
     return f"/mnt/{m_win.group(1).lower()}/{rest}" if rest else f"/mnt/{m_win.group(1).lower()}"
 
 
-def _normalize_workspace_key(raw: str) -> str:
-    """Normalize a local path, WSL /mnt/<drive> path, or file:// URI into a canonical workspace comparison key."""
+def _strip_win32_extended_prefix(raw: str) -> str:
+    """Strip Win32 extended-length `\\\\?\\` / `//?/` prefixes (`\\\\?\\C:\\...`, `\\\\?\\UNC\\...`)."""
     text = (raw or "").strip()
+    m_unc = re.match(r"^(?:\\\\\?\\|//\?/)UNC[\\/](.*)$", text, re.IGNORECASE)
+    if m_unc:
+        return "\\\\" + m_unc.group(1)
+    m_drv = re.match(r"^(?:\\\\\?\\|//\?/)([A-Za-z]:.*)$", text)
+    if m_drv:
+        return m_drv.group(1)
+    return text
+
+
+def _normalize_workspace_key(raw: str) -> str:
+    """Normalize a local path, extended `\\\\?\\` path, WSL /mnt/<drive> path, or file:// URI into a canonical key."""
+    text = _strip_win32_extended_prefix(raw)
     if not text:
         return ""
     if text.lower().startswith("file://"):
@@ -161,8 +177,8 @@ def _is_pure_posix_path(raw: str) -> bool:
 
 
 def _is_windows_drive_path(raw: str) -> bool:
-    """Return True when `raw` is a Windows drive path (`C:\\...`, `C:/...`) or UNC path (`\\\\server\\share`)."""
-    text = (raw or "").strip()
+    """Return True when `raw` is a Windows drive path (`C:\\...`, `\\\\?\\C:\\...`, `C:/...`) or UNC path."""
+    text = _strip_win32_extended_prefix(raw)
     if not text:
         return False
     return bool(re.match(r"^[A-Za-z]:(?:[\\/]|$)", text) or re.match(r"^\\\\[^\\]+", text))
@@ -414,7 +430,7 @@ def check_driver_host_affinity(
                         }
             return None
 
-        if driver in ("agy-cli", "grok-cli", "codex-cli", "vscode-chat"):
+        if driver in ("agy-cli", "grok-cli", "codex-cli", "codex-desktop", "vscode-chat"):
             if explicit_bin and _is_pure_posix_path(explicit_bin) and not has_local_explicit_bin:
                 return {
                     "reason": "HOST_MISMATCH",
@@ -425,6 +441,8 @@ def check_driver_host_affinity(
                     "reason": "HOST_MISMATCH",
                     "detail": f"driver '{driver}' cwd {raw_cwd!r} is a POSIX path on Windows host",
                 }
+            if driver == "codex-desktop" and store is not None:
+                return _check_codex_desktop_preclaim_ready(agent_cfg, store=store, host_os=eff_os)
             return None
 
         if driver == "command":
@@ -450,6 +468,34 @@ def check_driver_host_affinity(
                 "reason": "HOST_MISMATCH",
                 "detail": f"binary {explicit_bin!r} is a Windows path on POSIX host",
             }
+        return None
+
+    if driver == "codex-desktop":
+        win_target = bool(
+            (explicit_bin and _is_windows_drive_path(explicit_bin))
+            or (raw_cwd and _is_windows_drive_path(raw_cwd))
+        )
+        if win_target and not has_local_explicit_bin:
+            wsl_cmd_exe = "/mnt/c/Windows/System32/cmd.exe"
+            if not os.path.isfile(wsl_cmd_exe):
+                return {
+                    "reason": "HOST_MISMATCH",
+                    "detail": f"driver 'codex-desktop' cwd {raw_cwd or explicit_bin!r} is a Windows path on POSIX host",
+                }
+            c_homes = _discover_codex_home_candidates(
+                raw_cwd,
+                summary_db=agent_cfg.get("summary_db"),
+                mailbox_dir=store.root if store is not None else None,
+                host_os=eff_os,
+            )
+            c_bin = _resolve_codex_binary(explicit_bin or None, codex_homes=c_homes, host_os=eff_os)
+            if not c_bin or not os.path.isfile(c_bin):
+                return {
+                    "reason": "HOST_MISMATCH",
+                    "detail": "Windows Codex Desktop binary is inaccessible from this POSIX host",
+                }
+        if store is not None:
+            return _check_codex_desktop_preclaim_ready(agent_cfg, store=store, host_os=eff_os)
         return None
 
     if driver in ("agy-cli", "grok-cli", "codex-cli", "vscode-chat"):
@@ -480,6 +526,372 @@ def check_driver_host_affinity(
                 "detail": f"command cwd {raw_cwd!r} is a Windows path on POSIX host",
             }
     return None
+
+
+_UUID_STRICT_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_WIN_USER_ROOT_RE = re.compile(r"^([A-Za-z]):[\\/](?:[Uu]sers)[\\/]([^\\/]+)(?:[\\/]|$)")
+_WSL_USER_ROOT_RE = re.compile(r"^/mnt/([A-Za-z])/(?:[Uu]sers)/([^/]+)(?:/|$)")
+_CODEX_CLI_TOML_RE = re.compile(r"""CODEX_CLI_PATH\s*=\s*['"]([^'"]+)['"]""")
+_CODEX_APP_RES_RE = re.compile(r"""([A-Za-z]:\\+Program Files\\+WindowsApps\\+OpenAI\.Codex_[^'"]+\\+app\\+resources)""")
+_CODEX_APPX_CACHE: dict[str, str | None] = {}
+
+
+def _to_sqlite_ro_uri(db_file: str, *, immutable: bool = False) -> str:
+    norm = os.path.abspath(db_file).replace("\\", "/")
+    uri_path = f"/{urllib.parse.quote(norm, safe='/:')}" if re.match(r"^[A-Za-z]:/", norm) else urllib.parse.quote(norm, safe="/:")
+    query = "?mode=ro&immutable=1" if immutable else "?mode=ro"
+    return f"file://{uri_path}{query}"
+
+
+def _connect_sqlite_ro(db_file: str) -> sqlite3.Connection:
+    try:
+        return sqlite3.connect(_to_sqlite_ro_uri(db_file, immutable=False), uri=True, timeout=3.0)
+    except sqlite3.OperationalError:
+        return sqlite3.connect(_to_sqlite_ro_uri(db_file, immutable=True), uri=True, timeout=3.0)
+
+
+def _discover_codex_home_candidates(
+    cwd: str | None = None,
+    *,
+    summary_db: str | None = None,
+    mailbox_dir: str | Path | None = None,
+    home_dir: str | Path | None = None,
+    host_os: str | None = None,
+) -> list[str]:
+    eff_os = host_os or os.name
+    seen: set[str] = set()
+    out: list[str] = []
+
+    def _add(cand: str | None) -> None:
+        if not cand:
+            return
+        clean = cand.strip()
+        if not clean or clean in seen:
+            return
+        seen.add(clean)
+        out.append(clean)
+
+    if summary_db:
+        s_local = _translate_local_bridge_path(os.path.expanduser(str(summary_db).strip()))
+        _add(os.path.dirname(s_local))
+
+    env_codex = os.environ.get("CODEX_HOME", "").strip()
+    if env_codex:
+        _add(_translate_local_bridge_path(os.path.expanduser(env_codex)))
+
+    for hint in (cwd, str(mailbox_dir) if mailbox_dir is not None else ""):
+        clean_hint = _strip_win32_extended_prefix(hint or "")
+        if not clean_hint:
+            continue
+        m_win = _WIN_USER_ROOT_RE.match(clean_hint)
+        if m_win:
+            drv, uname = m_win.group(1), m_win.group(2)
+            if eff_os == "nt":
+                _add(f"{drv.upper()}:\\Users\\{uname}\\.codex")
+            else:
+                _add(f"/mnt/{drv.lower()}/Users/{uname}/.codex")
+            continue
+        m_wsl = _WSL_USER_ROOT_RE.match(clean_hint.replace("\\", "/"))
+        if m_wsl:
+            drv, uname = m_wsl.group(1), m_wsl.group(2)
+            if eff_os == "nt":
+                _add(f"{drv.upper()}:\\Users\\{uname}\\.codex")
+            else:
+                _add(f"/mnt/{drv.lower()}/Users/{uname}/.codex")
+
+    base_home = str(home_dir) if home_dir is not None else os.path.expanduser("~")
+    sep = "\\" if eff_os == "nt" else "/"
+    _add(f"{base_home.rstrip('/\\')}{sep}.codex")
+    return out
+
+
+def _discover_codex_state_dbs(
+    codex_homes: list[str],
+    *,
+    summary_db: str | None = None,
+) -> list[str]:
+    if summary_db:
+        s_local = _translate_local_bridge_path(os.path.expanduser(str(summary_db).strip()))
+        return [s_local] if os.path.isfile(s_local) else []
+
+    dbs: list[str] = []
+    for c_home in codex_homes:
+        if not os.path.isdir(c_home):
+            continue
+        preferred = os.path.join(c_home, "state_5.sqlite")
+        if os.path.isfile(preferred):
+            dbs.append(preferred)
+        try:
+            extra_states: list[tuple[int, str]] = []
+            with os.scandir(c_home) as it:
+                for entry in it:
+                    m = re.match(r"^state_(\d+)\.sqlite$", entry.name)
+                    if m and entry.name != "state_5.sqlite" and entry.is_file():
+                        extra_states.append((int(m.group(1)), entry.path))
+            for _, p in sorted(extra_states, key=lambda x: x[0], reverse=True):
+                dbs.append(p)
+        except OSError:
+            pass
+    return dbs
+
+
+def resolve_latest_codex_session(
+    cwd: str,
+    *,
+    session_id: str | None = None,
+    summary_db: str | None = None,
+    mailbox_dir: str | Path | None = None,
+    home_dir: str | Path | None = None,
+) -> str | None:
+    """Resolve the latest non-archived OpenAI Codex thread UUID matching `session_id` (UUID/name) or `cwd`."""
+    clean_sid = (session_id or "").strip()
+    target_key = _normalize_workspace_key(cwd) if cwd else ""
+    if not clean_sid and not target_key:
+        return None
+
+    codex_homes = _discover_codex_home_candidates(
+        cwd,
+        summary_db=summary_db,
+        mailbox_dir=mailbox_dir,
+        home_dir=home_dir,
+    )
+    db_candidates = _discover_codex_state_dbs(codex_homes, summary_db=summary_db)
+
+    for db_file in db_candidates:
+        for attempt in range(3):
+            try:
+                conn = _connect_sqlite_ro(db_file)
+                try:
+                    t_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(threads)").fetchall()}
+                    if "id" not in t_cols or "cwd" not in t_cols:
+                        break
+
+                    proj_roots: dict[str, set[str]] = {}
+                    pr_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(project_roots)").fetchall()}
+                    if "project_id" in pr_cols and "path" in pr_cols:
+                        for pid, ppath in conn.execute("SELECT project_id, path FROM project_roots").fetchall():
+                            if pid and ppath:
+                                proj_roots.setdefault(str(pid), set()).add(_normalize_workspace_key(str(ppath)))
+
+                    sel_name = "name" if "name" in t_cols else "NULL"
+                    sel_title = "title" if "title" in t_cols else "NULL"
+                    sel_proj = "project_id" if "project_id" in t_cols else "NULL"
+                    where_sql = " WHERE COALESCE(archived, 0) = 0" if "archived" in t_cols else ""
+                    if "updated_at_ms" in t_cols and "updated_at" in t_cols:
+                        order_sql = "COALESCE(updated_at_ms, updated_at * 1000, 0) DESC, rowid DESC"
+                    elif "updated_at_ms" in t_cols:
+                        order_sql = "COALESCE(updated_at_ms, 0) DESC, rowid DESC"
+                    elif "updated_at" in t_cols:
+                        order_sql = "COALESCE(updated_at, 0) DESC, rowid DESC"
+                    else:
+                        order_sql = "rowid DESC"
+
+                    rows = conn.execute(
+                        f"SELECT id, cwd, {sel_name}, {sel_title}, {sel_proj} FROM threads{where_sql} ORDER BY {order_sql}"
+                    ).fetchall()
+                finally:
+                    conn.close()
+
+                if clean_sid:
+                    sid_low = clean_sid.lower()
+                    for row in rows:
+                        r_id = str(row[0] or "").strip()
+                        r_name = str(row[2] or "").strip()
+                        r_title = str(row[3] or "").strip()
+                        if not r_id:
+                            continue
+                        if r_id.lower() == sid_low or (r_name and r_name.lower() == sid_low) or (r_title and r_title.lower() == sid_low):
+                            return validate_session_id(r_id)
+                elif target_key:
+                    for row in rows:
+                        r_id = str(row[0] or "").strip()
+                        r_cwd = str(row[1] or "").strip()
+                        r_proj = str(row[4] or "").strip()
+                        if not r_id:
+                            continue
+                        if (r_cwd and _normalize_workspace_key(r_cwd) == target_key) or (
+                            r_proj and target_key in proj_roots.get(r_proj, set())
+                        ):
+                            return validate_session_id(r_id)
+                break
+            except sqlite3.OperationalError:
+                if attempt + 1 < 3:
+                    time.sleep(0.03)
+                    continue
+                break
+            except (sqlite3.Error, MailboxError):
+                break
+
+    if clean_sid and _UUID_STRICT_RE.match(clean_sid) and not db_candidates:
+        return validate_session_id(clean_sid)
+    return None
+
+
+def _resolve_codex_binary(
+    explicit_bin: str | None = None,
+    *,
+    codex_homes: list[str] | tuple[str, ...] = (),
+    host_os: str | None = None,
+) -> str | None:
+    eff_os = host_os or os.name
+    clean_exp = (explicit_bin or "").strip()
+    if clean_exp:
+        local_exp = _translate_local_bridge_path(clean_exp)
+        if os.path.isfile(local_exp):
+            return local_exp
+        found_exp = shutil.which(clean_exp)
+        return found_exp or clean_exp
+
+    for c_home in codex_homes:
+        cfg_file = os.path.join(c_home, "config.toml")
+        if not os.path.isfile(cfg_file):
+            continue
+        try:
+            with open(cfg_file, "r", encoding="utf-8", errors="replace") as fh:
+                raw_toml = fh.read(262144)
+        except OSError:
+            continue
+        m_cli = _CODEX_CLI_TOML_RE.search(raw_toml)
+        if m_cli:
+            raw_cand = m_cli.group(1).replace("\\\\", "\\")
+            local_cand = _translate_local_bridge_path(raw_cand)
+            if os.path.isfile(local_cand):
+                return local_cand
+        m_res = _CODEX_APP_RES_RE.search(raw_toml)
+        if m_res:
+            raw_res = re.sub(r"\\+", r"\\", m_res.group(1))
+            local_cand = _translate_local_bridge_path(f"{raw_res}\\codex.exe")
+            if os.path.isfile(local_cand):
+                return local_cand
+
+    which_bin = shutil.which("codex")
+    if which_bin:
+        return which_bin
+
+    if eff_os == "nt":
+        if "msix" in _CODEX_APPX_CACHE:
+            return _CODEX_APPX_CACHE["msix"]
+        ps_exe = shutil.which("powershell") or r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+        found_msix: str | None = None
+        if os.path.isfile(ps_exe) or shutil.which("powershell"):
+            try:
+                res = _run_capture(
+                    [
+                        ps_exe,
+                        "-NoLogo",
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        "(Get-AppxPackage -Name 'OpenAI.Codex' | Sort-Object Version -Descending | Select-Object -First 1).InstallLocation",
+                    ],
+                    timeout=5.0,
+                )
+                loc = (res.stdout or "").strip()
+                if res.returncode == 0 and loc:
+                    cand_exe = os.path.join(loc, "app", "resources", "codex.exe")
+                    if os.path.isfile(cand_exe):
+                        found_msix = cand_exe
+            except (OSError, subprocess.SubprocessError):
+                found_msix = None
+        _CODEX_APPX_CACHE["msix"] = found_msix
+        return found_msix
+    return None
+
+
+def _check_codex_desktop_preclaim_ready(
+    agent_cfg: dict[str, Any],
+    *,
+    store: MailboxStore,
+    host_os: str | None = None,
+) -> dict[str, str] | None:
+    eff_os = host_os or os.name
+    aid_raw = str(agent_cfg.get("agent_id") or "").strip()
+    if aid_raw:
+        q_counts = store.count_box_states(aid_raw)
+        if q_counts["unread"] == 0 and q_counts["claimed"] == 0:
+            return None
+
+    raw_cwd = str(agent_cfg.get("cwd") or "").strip()
+    raw_sid = str(agent_cfg.get("session_id") or "").strip()
+    explicit_bin = str(agent_cfg.get("binary") or "").strip()
+    c_homes = _discover_codex_home_candidates(
+        raw_cwd,
+        summary_db=agent_cfg.get("summary_db"),
+        mailbox_dir=store.root,
+        host_os=eff_os,
+    )
+    c_bin = _resolve_codex_binary(explicit_bin or None, codex_homes=c_homes, host_os=eff_os)
+    if not c_bin or not (os.path.isfile(c_bin) or shutil.which(c_bin) is not None):
+        return {
+            "reason": "CODEX_DESKTOP_UNAVAILABLE",
+            "detail": "OpenAI Codex binary ('codex.exe' / 'codex') was not found",
+        }
+    resolved_sid = resolve_latest_codex_session(
+        raw_cwd,
+        session_id=raw_sid or None,
+        summary_db=agent_cfg.get("summary_db"),
+        mailbox_dir=store.root,
+    )
+    if not resolved_sid:
+        return {
+            "reason": "CODEX_DESKTOP_UNAVAILABLE",
+            "detail": (
+                f"no active Codex Desktop thread found for workspace {raw_cwd!r} "
+                "(send one initial message in Codex Desktop to materialize the thread)"
+                if raw_cwd
+                else "driver 'codex-desktop' requires --cwd or --session-id"
+            ),
+        }
+    return None
+
+
+def _trigger_codex_desktop_wake(
+    thread_uuid: str,
+    *,
+    has_explicit_binary: bool = False,
+) -> dict[str, Any]:
+    if not _UUID_STRICT_RE.match(thread_uuid):
+        return {"invoked": False, "reason": "non-uuid-session"}
+
+    wake_uri = f"codex://threads/wake/{thread_uuid.lower()}"
+    custom_waker = os.environ.get("AIM_CODEX_WAKE_BIN", "").strip()
+    if custom_waker:
+        w_res = _run_capture([custom_waker, wake_uri], timeout=10.0)
+        return {"invoked": True, "uri": wake_uri, "returncode": w_res.returncode}
+
+    # Keep unit tests passing custom --binary hermetic (never pop open host Desktop protocol handlers)
+    if has_explicit_binary:
+        return {"invoked": False, "uri": wake_uri, "reason": "hermetic-explicit-binary"}
+
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            alias_exe = os.path.join(local_app, "Microsoft", "WindowsApps", "chatgpt-desktop.exe")
+            if os.path.exists(alias_exe):
+                try:
+                    w_res = _run_capture([alias_exe, "--single-argument", wake_uri], timeout=10.0)
+                    return {"invoked": True, "uri": wake_uri, "returncode": w_res.returncode}
+                except (OSError, subprocess.SubprocessError):
+                    pass
+        cmd_exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "cmd.exe")
+        w_res = _run_capture([cmd_exe, "/d", "/c", "start", "", wake_uri], timeout=10.0)
+        return {"invoked": True, "uri": wake_uri, "returncode": w_res.returncode}
+
+    wsl_cmd = "/mnt/c/Windows/System32/cmd.exe"
+    if os.path.isfile(wsl_cmd):
+        w_res = _run_capture([wsl_cmd, "/d", "/c", "start", "", wake_uri], cwd="/mnt/c", timeout=10.0)
+        return {"invoked": True, "uri": wake_uri, "returncode": w_res.returncode}
+
+    if sys.platform == "darwin" and shutil.which("open"):
+        w_res = _run_capture(["open", "-g", wake_uri], timeout=10.0)
+        return {"invoked": True, "uri": wake_uri, "returncode": w_res.returncode}
+
+    xdg_open = shutil.which("xdg-open")
+    if xdg_open:
+        w_res = _run_capture([xdg_open, wake_uri], timeout=10.0)
+        return {"invoked": True, "uri": wake_uri, "returncode": w_res.returncode}
+
+    return {"invoked": False, "uri": wake_uri, "reason": "no-protocol-launcher"}
 
 
 def resolve_latest_dsh_session(
@@ -1213,6 +1625,95 @@ def _dispatch_wake_inner(
             "delivered_at": utc_iso(),
         }
 
+    if driver == "codex-desktop":
+        explicit_bin = str(agent_cfg.get("binary") or "").strip()
+        c_homes = _discover_codex_home_candidates(
+            str(cwd) if cwd else None,
+            summary_db=agent_cfg.get("summary_db"),
+            mailbox_dir=mailbox_dir,
+        )
+        codex_bin = _resolve_codex_binary(explicit_bin or None, codex_homes=c_homes) or "codex"
+        resolved_dynamically = False
+        if session_id:
+            target_sid = (
+                resolve_latest_codex_session(
+                    str(cwd or ""),
+                    session_id=session_id,
+                    summary_db=agent_cfg.get("summary_db"),
+                    mailbox_dir=mailbox_dir,
+                )
+                or session_id
+            )
+        elif cwd:
+            target_sid = resolve_latest_codex_session(
+                str(cwd),
+                summary_db=agent_cfg.get("summary_db"),
+                mailbox_dir=mailbox_dir,
+            )
+            resolved_dynamically = target_sid is not None
+        else:
+            target_sid = None
+
+        if not target_sid:
+            if dry_run and cwd:
+                dry_cmd = [str(codex_bin), "queue", "--thread", f"<auto:{cwd}>", "--message", prompt]
+                return {"status": "DRY_RUN", "driver": driver, "command": dry_cmd, "delivered_at": utc_iso()}
+            err_msg = (
+                f"No active OpenAI Codex thread found for workspace {cwd!r} in state_5.sqlite "
+                "(send one initial message in Codex Desktop or pass --session-id)."
+                if cwd
+                else f"Agent '{agent_id}' with driver 'codex-desktop' requires --cwd (<workspace>) or --session-id (<thread_id>)."
+            )
+            return {
+                "status": "FAILED",
+                "driver": driver,
+                "returncode": 1,
+                "stderr": err_msg,
+                "delivered_at": utc_iso(),
+            }
+
+        queue_cmd = [str(codex_bin), "queue", "--thread", target_sid, "--message", prompt]
+        wake_uri = f"codex://threads/wake/{target_sid.lower()}" if _UUID_STRICT_RE.match(target_sid) else None
+        if dry_run:
+            cdx_dry: dict[str, Any] = {
+                "status": "DRY_RUN",
+                "driver": driver,
+                "command": queue_cmd,
+                "wake_uri": wake_uri,
+                "delivered_at": utc_iso(),
+            }
+            if resolved_dynamically:
+                cdx_dry["resolved_session_id"] = target_sid
+            return cdx_dry
+
+        res_q = _run_capture(queue_cmd, timeout=min(60.0, timeout))
+        if res_q.returncode != 0:
+            return {
+                "status": "FAILED",
+                "driver": driver,
+                "command": queue_cmd,
+                "returncode": res_q.returncode,
+                "stdout": res_q.stdout,
+                "stderr": res_q.stderr,
+                "delivered_at": utc_iso(),
+            }
+
+        wake_info = _trigger_codex_desktop_wake(target_sid, has_explicit_binary=bool(explicit_bin))
+        cdx_out: dict[str, Any] = {
+            "status": "DELIVERED",
+            "driver": driver,
+            "command": queue_cmd,
+            "wake": wake_info,
+            "returncode": 0,
+            "stdout": res_q.stdout,
+            "stderr": res_q.stderr,
+            "session_id": None if resolved_dynamically else target_sid,
+            "delivered_at": utc_iso(),
+        }
+        if resolved_dynamically:
+            cdx_out["resolved_session_id"] = target_sid
+        return cdx_out
+
     if driver == "codex-cli":
         codex_bin = agent_cfg.get("binary") or shutil.which("codex") or "codex"
         if session_id:
@@ -1598,7 +2099,7 @@ def inspect_fleet_health(
             totals["dnd"] += 1
 
         target = cfg.get("session_id") or cfg.get("tmux_session") or cfg.get("http_url")
-        if not target and drv in ("agy-desktop-sidecar", "agy-cli", "dsh-desktop") and cfg.get("cwd"):
+        if not target and drv in ("agy-desktop-sidecar", "agy-cli", "dsh-desktop", "codex-desktop") and cfg.get("cwd"):
             target = "auto(cwd)"
         target = str(target or "-")
 
@@ -1681,6 +2182,47 @@ def inspect_fleet_health(
                 else:
                     presence = "OFFLINE"
                     detail = "no active dsh plugin heartbeat"
+
+        elif drv == "codex-desktop":
+            raw_cwd = str(cfg.get("cwd") or "").strip()
+            raw_sid = str(cfg.get("session_id") or "").strip()
+            explicit_bin = str(cfg.get("binary") or "").strip()
+            affinity = check_driver_host_affinity(cfg)
+            if affinity is not None and affinity["reason"] == "HOST_MISMATCH":
+                presence = "REMOTE_HOST"
+                detail = affinity["detail"]
+            else:
+                c_homes = _discover_codex_home_candidates(
+                    raw_cwd,
+                    summary_db=cfg.get("summary_db"),
+                    mailbox_dir=store.root,
+                )
+                c_bin = _resolve_codex_binary(explicit_bin or None, codex_homes=c_homes)
+                bin_ok = bool(c_bin and (os.path.isfile(c_bin) or shutil.which(c_bin) is not None))
+                resolved_sid = resolve_latest_codex_session(
+                    raw_cwd,
+                    session_id=raw_sid or None,
+                    summary_db=cfg.get("summary_db"),
+                    mailbox_dir=store.root,
+                )
+                if not bin_ok:
+                    presence = "OFFLINE"
+                    detail = "codex binary not found"
+                elif not resolved_sid:
+                    presence = "OFFLINE"
+                    detail = "no active Codex thread found for workspace"
+                else:
+                    has_writer_lock = any(
+                        os.path.exists(os.path.join(ch, "thread-writer-locks", f"{resolved_sid}.lock"))
+                        for ch in c_homes
+                    )
+                    short_sid = resolved_sid[:8]
+                    if has_writer_lock:
+                        presence = "ONLINE"
+                        detail = f"codex thread {short_sid} active (Desktop open)"
+                    else:
+                        presence = "READY"
+                        detail = f"codex thread {short_sid} ready (queue+wake)"
 
         elif drv == "opencode-http":
             url = str(cfg.get("http_url") or "http://127.0.0.1:4096")

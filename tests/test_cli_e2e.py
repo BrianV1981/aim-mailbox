@@ -1133,3 +1133,71 @@ def test_cli_reply_ack_required_boolean_optional_and_help_e2e(tmp_path: Path) ->
         assert "DSH_BRIDGE_UNAVAILABLE" in help_txt
 
 
+def test_cli_codex_install_hooks_mcp_config_and_auto_cwd_e2e(tmp_path: Path) -> None:
+    mb = str(tmp_path / "mb")
+    codex_home = tmp_path / "codex_home"
+    codex_home.mkdir(parents=True)
+    cfg_toml = codex_home / "config.toml"
+    existing_toml = (
+        'model = "gpt-5.6-luna"\n'
+        "[windows]\n"
+        'sandbox = "elevated"\n\n'
+        "[mcp_servers.search_lancedb]\n"
+        'command = "python"\n'
+        'args = ["mcp_lancedb.py"]\n'
+    )
+    cfg_toml.write_text(existing_toml, encoding="utf-8")
+
+    # 1. Dry-run leaves config.toml untouched
+    r_dry = _run_cli(
+        "install-hooks", "--harness", "codex", "--agent", "codex",
+        "--config-dir", str(codex_home), "--mailbox-dir", mb, "--dry-run", "--json",
+    )
+    assert r_dry.returncode == 0
+    assert cfg_toml.read_text(encoding="utf-8") == existing_toml
+
+    # 2. Repeated install is idempotent, preserves existing TOML sections, and registers [mcp_servers.aim_mail]
+    for _ in range(2):
+        r_inst = _run_cli(
+            "install-hooks", "--harness", "codex", "--agent", "codex",
+            "--config-dir", str(codex_home), "--mailbox-dir", mb, "--json",
+        )
+        assert r_inst.returncode == 0
+        inst_payload = json.loads(r_inst.stdout)
+        assert inst_payload["mcp_config_path"] == str(cfg_toml.resolve())
+
+    patched_toml = cfg_toml.read_text(encoding="utf-8")
+    assert 'model = "gpt-5.6-luna"' in patched_toml
+    assert "[mcp_servers.search_lancedb]" in patched_toml
+    assert patched_toml.count("[mcp_servers.aim_mail]") == 1
+    assert "mcp_stdio.py" in patched_toml
+
+    # 3. Registering codex-desktop with --cwd displays target=auto(cwd)
+    ws_dir = tmp_path / "codex_proj"
+    ws_dir.mkdir()
+    assert (
+        _run_cli(
+            "register", "codex", "--driver", "codex-desktop",
+            "--cwd", str(ws_dir), "--mailbox-dir", mb,
+        ).returncode
+        == 0
+    )
+    r_agents = _run_cli("agents", "--mailbox-dir", mb)
+    assert "driver=codex-desktop" in r_agents.stdout
+    assert "target=auto(cwd)" in r_agents.stdout
+
+    # 4. Uninstall cleanly strips [mcp_servers.aim_mail] while preserving user config.toml sections
+    r_un = _run_cli(
+        "install-hooks", "--harness", "codex", "--agent", "codex",
+        "--config-dir", str(codex_home), "--uninstall", "--json",
+    )
+    assert r_un.returncode == 0
+    assert json.loads(r_un.stdout)["uninstalled"] is True
+    after_toml = cfg_toml.read_text(encoding="utf-8")
+    assert "[mcp_servers.aim_mail]" not in after_toml
+    assert "mcp_stdio.py" not in after_toml
+    assert 'model = "gpt-5.6-luna"' in after_toml
+    assert "[mcp_servers.search_lancedb]" in after_toml
+
+
+

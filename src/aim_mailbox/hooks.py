@@ -2,15 +2,35 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
-from .store import MailboxError, _chmod_safe, _unlink_with_retry, validate_agent_id, write_json_atomic
+from .store import (
+    MailboxError,
+    _chmod_safe,
+    _replace_with_retry,
+    _unlink_with_retry,
+    resolve_mailbox_dir,
+    validate_agent_id,
+    write_json_atomic,
+)
 
 HARNESS_NAMES = ("agy", "opencode", "codex", "grok", "dsh", "generic")
+_CODEX_MCP_BEGIN = "# --- BEGIN AIM-MAILBOX CODEX MCP ---"
+_CODEX_MCP_END = "# --- END AIM-MAILBOX CODEX MCP ---"
+_CODEX_BLOCK_RE = re.compile(
+    r"\n?# --- BEGIN AIM-MAILBOX CODEX MCP ---[\s\S]*?# --- END AIM-MAILBOX CODEX MCP ---\n?",
+    re.MULTILINE,
+)
+_CODEX_SECTION_RE = re.compile(
+    r"\n?\[mcp_servers\.aim_mail\][\s\S]*?(?=\n\[|\Z)",
+    re.MULTILINE,
+)
 
 
 def _resolve_aim_bin(aim_bin: str | None = None) -> str:
@@ -110,14 +130,47 @@ def _resolve_target_path(
     return base, base / f"aim-mailbox-{aid}.{ext}"
 
 
-def _write_script_atomic(dst: Path, content: str) -> None:
+def _write_script_atomic(dst: Path, content: str, *, mode: int = 0o700) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     _chmod_safe(dst.parent, 0o700)
     tmp_path = dst.parent / f".tmp_{dst.name}_{os.getpid()}"
     tmp_path.write_text(content, encoding="utf-8", newline="\n" if os.name != "nt" else "\r\n")
-    _chmod_safe(tmp_path, 0o700)
-    os.replace(tmp_path, dst)
-    _chmod_safe(dst, 0o700)
+    _chmod_safe(tmp_path, mode)
+    _replace_with_retry(tmp_path, dst)
+    _chmod_safe(dst, mode)
+
+
+def _strip_codex_mcp_sections(raw_toml: str) -> tuple[str, bool]:
+    cleaned, n1 = _CODEX_BLOCK_RE.subn("\n", raw_toml)
+    cleaned, n2 = _CODEX_SECTION_RE.subn("\n", cleaned)
+    if (n1 + n2) == 0:
+        return raw_toml, False
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).rstrip()
+    return (f"{cleaned}\n" if cleaned else ""), True
+
+
+def _build_codex_mcp_block(
+    agent_id: str,
+    *,
+    mailbox_dir: Path | None = None,
+    python_exe: str | None = None,
+    mcp_script_path: Path | None = None,
+) -> str:
+    py_cmd = str(python_exe or sys.executable)
+    script_path = str(mcp_script_path or (Path(__file__).resolve().parent / "mcp_stdio.py"))
+    mb_str = str(resolve_mailbox_dir(mailbox_dir))
+    args_toml = ", ".join(
+        json.dumps(item)
+        for item in (script_path, "--mailbox-dir", mb_str, "--default-agent", agent_id)
+    )
+    return (
+        f"{_CODEX_MCP_BEGIN}\n"
+        "[mcp_servers.aim_mail]\n"
+        f"command = {json.dumps(py_cmd)}\n"
+        f"args = [{args_toml}]\n"
+        "startup_timeout_sec = 15\n"
+        f"{_CODEX_MCP_END}\n"
+    )
 
 
 def install_hooks(
@@ -128,6 +181,8 @@ def install_hooks(
     config_dir: Path | None = None,
     workspace: Path | None = None,
     aim_bin: str | None = None,
+    python_exe: str | None = None,
+    mcp_script_path: Path | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Non-destructively install turn-boundary `check --inject --quiet` hooks for a target harness."""
@@ -217,8 +272,25 @@ def install_hooks(
         )
         hooks_map["Stop"] = cleaned_stop
         merged["hooks"] = hooks_map
+        raw_cfg_toml = base_dir / "config.toml"
+        if raw_cfg_toml.is_symlink():
+            raise MailboxError(f"Unsafe Codex config.toml symlink refused: {raw_cfg_toml}")
+        cfg_toml_path = raw_cfg_toml.resolve()
+        if not cfg_toml_path.is_relative_to(resolved_base):
+            raise MailboxError(f"Unsafe Codex config.toml path {cfg_toml_path}: escapes {base_dir}.")
+        existing_toml = cfg_toml_path.read_text(encoding="utf-8") if cfg_toml_path.is_file() else ""
+        stripped_toml, _ = _strip_codex_mcp_sections(existing_toml)
+        mcp_block = _build_codex_mcp_block(
+            aid,
+            mailbox_dir=mailbox_dir,
+            python_exe=python_exe,
+            mcp_script_path=mcp_script_path,
+        )
+        prefix_toml = stripped_toml.rstrip()
+        next_toml = f"{prefix_toml}\n\n{mcp_block}" if prefix_toml else mcp_block
         if not dry_run:
             write_json_atomic(target_path, merged)
+            _write_script_atomic(cfg_toml_path, next_toml, mode=0o600)
         cmd_preview = cmd_str
 
     elif h_name == "grok":
@@ -278,6 +350,8 @@ def install_hooks(
         "target_path": str(target_path),
         "command": cmd_preview,
     }
+    if h_name == "codex":
+        out["mcp_config_path"] = str((base_dir / "config.toml").resolve())
     if warnings:
         out["warnings"] = warnings
     return out
@@ -360,6 +434,23 @@ def uninstall_hooks(
                 hooks_map["Stop"] = kept_stop
                 updated["hooks"] = hooks_map
                 write_json_atomic(target_path, updated)
+
+        raw_cfg_toml = base_dir / "config.toml"
+        if raw_cfg_toml.is_symlink():
+            raise MailboxError(f"Unsafe Codex config.toml symlink refused: {raw_cfg_toml}")
+        cfg_toml_path = raw_cfg_toml.resolve()
+        if not cfg_toml_path.is_relative_to(resolved_base):
+            raise MailboxError(f"Unsafe Codex config.toml path {cfg_toml_path}: escapes {base_dir}.")
+        if cfg_toml_path.is_file():
+            existing_toml = cfg_toml_path.read_text(encoding="utf-8")
+            stripped_toml, had_mcp = _strip_codex_mcp_sections(existing_toml)
+            if had_mcp:
+                removed = True
+                if not dry_run:
+                    if stripped_toml.strip():
+                        _write_script_atomic(cfg_toml_path, stripped_toml, mode=0o600)
+                    else:
+                        _unlink_with_retry(cfg_toml_path)
 
     else:
         if target_path.is_file():

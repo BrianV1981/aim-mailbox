@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.3.4"
+__version__ = "0.3.5"
 
 from .dispatcher import pulse_mailbox, watch_mailbox
 from .drivers import (
@@ -10,6 +10,7 @@ from .drivers import (
     check_driver_host_affinity,
     inspect_fleet_health,
     install_agy_sidecar,
+    resolve_latest_codex_session,
     resolve_latest_dsh_session,
     uninstall_agy_sidecar,
 )
@@ -27,6 +28,7 @@ __all__ = [
     "install_dsh_plugin",
     "is_agent_dnd",
     "pulse_mailbox",
+    "resolve_latest_codex_session",
     "resolve_latest_dsh_session",
     "uninstall_agy_sidecar",
     "uninstall_dsh_plugin",

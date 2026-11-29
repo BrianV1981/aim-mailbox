@@ -2,6 +2,11 @@
 
 All notable changes to `aim-mailbox` are documented in this file.
 
+## [0.3.5] - 2026-11-29
+
+### Added
+- **OpenAI Codex Desktop Driver (`codex-desktop`), `state_5.sqlite` `auto(cwd)` & Host-Plane `aim_mail` Stdio MCP (`#26`):** Added `driver="codex-desktop"`, `resolve_latest_codex_session()` (normalizing Win32 `\\?\` extended workspace paths and matching `threads` / `project_roots` in `state_5.sqlite` across Windows 11 and WSL2 `/mnt/<drive>`), zero-glob MSIX `codex.exe` discovery (`config.toml` `CODEX_CLI_PATH` / `Get-AppxPackage`), lock-free `codex queue` + silent `codex://threads/wake/<uuid>` (`isWakeOnlyLaunch`) wake dispatch bypassing open GUI `thread-writer-locks`, `<5ms` `ONLINE`/`READY` presence via `thread-writer-locks/<uuid>.lock` in `amail agents --check`, `CODEX_DESKTOP_UNAVAILABLE` pre-claim guard (`attempts == 0`), and a zero-dependency pure-stdlib JSON-RPC 2.0 stdio MCP server (`src/aim_mailbox/mcp_stdio.py`, registered in `~/.codex/config.toml` `[mcp_servers.aim_mail]` by `amail install-hooks --harness codex`) so Windows sandboxed Codex sessions can read, reply, and ACK without outside-workspace ACL prompts.
+
 ## [0.3.4] - 2026-11-28
 
 ### Added

@@ -1799,4 +1799,277 @@ def test_windows_to_wsl2_tmux_bridge_delivers_online_skips_offline_and_falls_bac
     assert _evaluate_wake_exit_code(offline_summary, "aim-office", allow_deferred=True) == 0
 
 
+def test_codex_desktop_session_resolution_extended_win_paths_and_dispatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+    from aim_mailbox.drivers import inspect_fleet_health, resolve_latest_codex_session
+
+    codex_home = tmp_path / "codex_home"
+    thread_locks = codex_home / "thread-writer-locks"
+    thread_locks.mkdir(parents=True)
+    state_db = codex_home / "state_5.sqlite"
+
+    conn = sqlite3.connect(str(state_db))
+    conn.executescript(
+        """
+        CREATE TABLE projects (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            position INTEGER NOT NULL
+        );
+        CREATE TABLE project_roots (
+            project_id TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            path TEXT NOT NULL,
+            PRIMARY KEY (project_id, position)
+        );
+        CREATE TABLE threads (
+            id TEXT PRIMARY KEY,
+            cwd TEXT NOT NULL,
+            title TEXT NOT NULL,
+            archived INTEGER NOT NULL DEFAULT 0,
+            updated_at_ms INTEGER,
+            name TEXT,
+            project_id TEXT
+        );
+        """
+    )
+    uid_archived = "01a22600-0000-7000-8000-000000000001"
+    uid_older = "01a22600-0000-7000-8000-000000000002"
+    uid_latest = "01a2265f-2456-7321-aed9-8592fe11eee9"
+    # Codex Desktop on Windows stores extended-length `\\?\C:\...` paths in state_5.sqlite!
+    conn.execute("INSERT INTO projects VALUES ('proj-codex', 'codex', 1)")
+    conn.execute("INSERT INTO project_roots VALUES ('proj-codex', 0, 'C:\\Projects\\codex-ws')")
+    conn.executemany(
+        "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            (uid_archived, r"\\?\C:\Projects\codex-ws", "archived chat", 1, 9000, "archived-chat", "proj-codex"),
+            (uid_older, r"\\?\C:\Projects\codex-ws", "older chat", 0, 2000, "older-chat", "proj-codex"),
+            (uid_latest, r"\\?\C:\Projects\codex-ws", "active chat", 0, 5000, "Stand by for email tool work", None),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    # 1. Matches standard C:\..., extended \\?\C:\..., and WSL /mnt/c/... workspace keys
+    assert resolve_latest_codex_session(r"C:\Projects\codex-ws", summary_db=str(state_db)) == uid_latest
+    assert resolve_latest_codex_session(r"\\?\C:\Projects\codex-ws", summary_db=str(state_db)) == uid_latest
+    assert resolve_latest_codex_session("/mnt/c/Projects/codex-ws", summary_db=str(state_db)) == uid_latest
+
+    # 2. Explicit session_id resolves human thread name OR UUID while rejecting archived threads
+    assert (
+        resolve_latest_codex_session(
+            "",
+            session_id="Stand by for email tool work",
+            summary_db=str(state_db),
+        )
+        == uid_latest
+    )
+    assert resolve_latest_codex_session("", session_id=uid_older, summary_db=str(state_db)) == uid_older
+
+    # 3. Dispatching codex-desktop runs `codex queue --thread <uuid> --message <prompt>` without pinning session_id
+    queue_log = tmp_path / "codex_queue_calls.jsonl"
+    wake_log = tmp_path / "codex_wake_calls.jsonl"
+    fake_codex = _make_fake_cli(
+        tmp_path,
+        "fake_codex_bin",
+        (
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            f"Path({str(queue_log)!r}).open('a', encoding='utf-8').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            "print('Queued message for thread.')\n"
+            "sys.exit(0)\n"
+        ),
+    )
+    fake_waker = _make_fake_cli(
+        tmp_path,
+        "fake_codex_waker",
+        (
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            f"Path({str(wake_log)!r}).open('a', encoding='utf-8').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            "sys.exit(0)\n"
+        ),
+    )
+
+    store = MailboxStore(tmp_path / "mb")
+    store.register_agent(
+        "codex",
+        driver="codex-desktop",
+        cwd=r"C:\Projects\codex-ws",
+        binary=str(fake_codex),
+        summary_db=str(state_db),
+    )
+    # Mark active thread writer lock so inspect_fleet_health sees live Desktop attachment (ONLINE)
+    (thread_locks / f"{uid_latest}.lock").write_text("", encoding="utf-8")
+
+    health_online = inspect_fleet_health(store)
+    assert health_online["agents"]["codex"]["status"] == "ONLINE"
+    assert health_online["agents"]["codex"]["target"] == "auto(cwd)"
+
+    sent = store.send_envelope(
+        from_agent="aim-mailbox",
+        to_agent="codex",
+        body="Run fleet check",
+        ack_required=False,
+        operator_approved=True,
+    )
+    with monkeypatch.context() as mp:
+        mp.setenv("AIM_CODEX_WAKE_BIN", str(fake_waker))
+        pulse_res = pulse_mailbox(store, agent_id="codex")
+
+    assert len(pulse_res["dispatched"]) == 1
+    disp = pulse_res["dispatched"][0]["result"]
+    assert disp["status"] == "DELIVERED"
+    assert disp["resolved_session_id"] == uid_latest
+    # session_id in agents.json must stay None (handoff-proof auto(cwd))
+    assert (store.get_agent("codex") or {}).get("session_id") is None
+    # Async driver keeps ack_required=False envelope in claimed/ until recipient reads it
+    assert len(store.list_inbox("codex", state="claimed")) == 1
+    read_env = store.read_message("codex", str(sent["id"]))
+    assert read_env["state"] == "done"
+
+    q_calls = [json.loads(ln) for ln in queue_log.read_text(encoding="utf-8").splitlines()]
+    assert len(q_calls) == 1
+    assert q_calls[0][:3] == ["queue", "--thread", uid_latest]
+    assert q_calls[0][3] == "--message"
+    assert "aim_mail" in q_calls[0][4]
+
+    w_calls = [json.loads(ln) for ln in wake_log.read_text(encoding="utf-8").splitlines()]
+    assert w_calls == [[f"codex://threads/wake/{uid_latest}"]]
+
+    # Removing writer lock degrades ONLINE -> READY (queue+wake still ready on demand)
+    (thread_locks / f"{uid_latest}.lock").unlink()
+    health_ready = inspect_fleet_health(store)
+    assert health_ready["agents"]["codex"]["status"] == "READY"
+
+
+def test_mcp_stdio_server_confinement_and_framing(tmp_path: Path) -> None:
+    import io
+    from aim_mailbox.mcp_stdio import execute_aim_mail_tool, serve_mcp_stdio
+
+    mb = tmp_path / "pinned_mb"
+    other_mb = tmp_path / "other_mb"
+    store = MailboxStore(mb)
+    store.register_agent("codex", driver="none")
+    store.register_agent("aim-mailbox", driver="none")
+    sent = store.send_envelope(
+        from_agent="aim-mailbox",
+        to_agent="codex",
+        body="Hello from MCP test",
+        ack_required=True,
+        operator_approved=True,
+    )
+
+    # 1. Disallowed administrative subcommands (register, gc, pulse, watch, install-hooks) MUST fail closed
+    for blocked in ("register", "gc", "pulse", "watch", "install-hooks", "install-agy-sidecar"):
+        out_txt, is_err = execute_aim_mail_tool({"subcommand": blocked, "args": []}, mailbox_dir=mb)
+        assert is_err is True
+        assert "Unsupported or disallowed subcommand" in out_txt
+
+    # 2. Caller-supplied --mailbox-dir attempts are stripped so pinned mailbox_dir cannot be escaped
+    out_inb, is_err_inb = execute_aim_mail_tool(
+        {
+            "subcommand": "inbox",
+            "args": ["--mailbox-dir", str(other_mb), f"--mailbox-dir={other_mb}", "codex", "--state", "active", "--json"],
+        },
+        mailbox_dir=mb,
+        default_agent="codex",
+    )
+    assert is_err_inb is False
+    assert not other_mb.exists()
+    inb_payload = json.loads(out_inb)
+    assert inb_payload["count"] == 1
+    assert inb_payload["messages"][0]["id"] == sent["id"]
+
+    # 3. Full JSON-RPC 2.0 newline-delimited stdio session (initialize -> notifications/initialized -> tools/list -> tools/call)
+    requests = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "codex", "version": "0.171.0"}}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "aim_mail",
+                "arguments": {
+                    "subcommand": "reply",
+                    "args": ["codex", str(sent["id"]), "--body", "1. COMPLETED. 2. NEXT: DO NOT reply.", "--json"],
+                },
+            },
+        },
+    ]
+    raw_in = "".join(json.dumps(r) + "\n" for r in requests).encode("utf-8")
+    in_buf = io.BytesIO(raw_in)
+    out_buf = io.BytesIO()
+    assert serve_mcp_stdio(in_buf, out_buf, mailbox_dir=mb, default_agent="codex") == 0
+
+    responses = [json.loads(ln) for ln in out_buf.getvalue().decode("utf-8").splitlines() if ln.strip()]
+    assert [r["id"] for r in responses] == [1, 2, 3]
+    assert responses[0]["result"]["protocolVersion"] == "2025-03-26"
+    tools = responses[1]["result"]["tools"]
+    assert len(tools) == 1 and tools[0]["name"] == "aim_mail"
+    assert responses[2]["result"]["isError"] is False
+    reply_List = store.list_inbox("aim-mailbox", state="unread")
+    assert len(reply_List) == 1 and "COMPLETED" in reply_List[0]["body"]
+    assert store.list_inbox("codex", state="done")[0]["id"] == sent["id"]
+
+    # 4. Content-Length LSP-style MCP stdio framing also round-trips cleanly
+    ping_bytes = json.dumps({"jsonrpc": "2.0", "id": 99, "method": "ping"}).encode("utf-8")
+    cl_in = io.BytesIO(f"Content-Length: {len(ping_bytes)}\r\n\r\n".encode("ascii") + ping_bytes)
+    cl_out = io.BytesIO()
+    assert serve_mcp_stdio(cl_in, cl_out, mailbox_dir=mb) == 0
+    raw_cl_resp = cl_out.getvalue().decode("utf-8")
+    assert raw_cl_resp.startswith("Content-Length:")
+    assert json.loads(raw_cl_resp.split("\r\n\r\n", 1)[1])["id"] == 99
+
+
+def test_codex_desktop_cross_os_affinity_and_preclaim_skip(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from aim_mailbox.drivers import check_driver_host_affinity, inspect_fleet_health
+
+    store = MailboxStore(tmp_path / "mb")
+    store.register_agent("codex-win", driver="codex-desktop", cwd=r"C:\Projects\codex-win")
+    store.register_agent("codex-posix", driver="codex-desktop", cwd="/opt/posix/codex")
+    store.send_envelope(from_agent="lead", to_agent="codex-win", body="hi", ack_required=False, operator_approved=True)
+    store.send_envelope(from_agent="lead", to_agent="codex-posix", body="hi", ack_required=False, operator_approved=True)
+
+    # Pure POSIX host without /mnt/c/Windows/System32/cmd.exe skips Windows codex-desktop as HOST_MISMATCH
+    real_isfile = os.path.isfile
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "name", "posix")
+        mp.setattr(os.path, "isfile", lambda p: False if str(p).startswith("/mnt/c/") else real_isfile(p))
+        aff_win = check_driver_host_affinity(store.get_agent("codex-win") or {}, store=store)
+        assert aff_win is not None and aff_win["reason"] == "HOST_MISMATCH"
+        assert inspect_fleet_health(store)["agents"]["codex-win"]["status"] == "REMOTE_HOST"
+
+    # Windows host skips POSIX codex-desktop as HOST_MISMATCH, and unmaterialized thread as CODEX_DESKTOP_UNAVAILABLE (attempts=0)
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "name", "nt")
+        mp.setattr(shutil, "which", lambda name: None)
+        from aim_mailbox.drivers import _CODEX_APPX_CACHE
+
+        _CODEX_APPX_CACHE["msix"] = None
+        try:
+            aff_posix = check_driver_host_affinity(store.get_agent("codex-posix") or {}, store=store)
+            assert aff_posix is not None and aff_posix["reason"] == "HOST_MISMATCH"
+            s_pulse = pulse_mailbox(store)
+            skipped = {s["agent_id"]: s["reason"] for s in s_pulse["skipped"]}
+            assert skipped["codex-posix"] == "HOST_MISMATCH"
+            assert skipped["codex-win"] == "CODEX_DESKTOP_UNAVAILABLE"
+        finally:
+            _CODEX_APPX_CACHE.clear()
+
+    # Neither target burned attempts or moved to dead/
+    assert store.list_inbox("codex-win", state="unread")[0]["attempts"] == 0
+    assert store.list_inbox("codex-posix", state="unread")[0]["attempts"] == 0
+
+
+
+
 

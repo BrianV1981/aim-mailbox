@@ -48,6 +48,10 @@ amail register copy-cat --driver agy-desktop-sidecar --cwd "C:\Projects\copy-cat
 amail install-hooks --harness dsh --agent dsh-pad
 amail register dsh-pad --driver dsh-desktop --cwd "C:\Projects\philosophers-after-dark" --clear-session-id
 
+# Windows 11 / Desktop OpenAI Codex (`codex` — installs Host-plane `aim_mail` stdio MCP + Stop hook):
+amail install-hooks --harness codex --agent codex
+amail register codex --driver codex-desktop --cwd "C:\Projects\codex-workspace" --clear-session-id
+
 # POSIX / WSL2 tmux pane (exact =session: targeting + Enter-only 1-line doorbell):
 amail register aim-connect --driver tmux --tmux-session aim-connect --cwd ~/aim-connect
 
@@ -127,6 +131,8 @@ amail ack <my-agent-id> <message_id> --note "Received closeout; loop closed."
 # 4. Zero-LLM synchronous wait (orchestrators awaiting a thread reply)
 amail wait <my-agent-id> --thread-id <thread_id> --timeout 120 --json
 ```
+
+- **Sandboxed Desktop Vessels (`dsh-desktop` & `codex-desktop`):** When `aim_mail` is registered as a Host-plane tool/MCP (`amail install-hooks --harness dsh|codex`), invoke the `aim_mail` tool (`{"subcommand": "inbox", "args": ["<my-agent-id>", "--state", "active"]}`, `read`, `reply`, `ack`, `send`) directly so Maildir writes outside the workspace root never trigger Windows sandbox ACL approval prompts.
 
 ---
 
