@@ -341,16 +341,14 @@ class MailboxStore:
         except OSError:
             return None
 
-    def read_watcher_heartbeat(
+    def _read_heartbeat_file(
         self,
+        hb_name: str,
         *,
-        sidecar: bool = True,
         now: dt.datetime | None = None,
         stale_multiplier: float = 4.0,
         min_fresh_seconds: float = 10.0,
     ) -> dict[str, Any] | None:
-        """Read and evaluate freshness of the latest Sidecar or watcher heartbeat file."""
-        hb_name = "_sidecar_heartbeat.json" if sidecar else "_watch_heartbeat.json"
         hb_path = os.path.join(str(self.locks_dir), hb_name)
         if not os.path.isfile(hb_path):
             return None
@@ -370,6 +368,38 @@ class MailboxStore:
             return out
         except (OSError, ValueError, TypeError, json.JSONDecodeError):
             return None
+
+    def read_watcher_heartbeat(
+        self,
+        *,
+        sidecar: bool = True,
+        now: dt.datetime | None = None,
+        stale_multiplier: float = 4.0,
+        min_fresh_seconds: float = 10.0,
+    ) -> dict[str, Any] | None:
+        """Read and evaluate freshness of the latest Sidecar or watcher heartbeat file."""
+        hb_name = "_sidecar_heartbeat.json" if sidecar else "_watch_heartbeat.json"
+        return self._read_heartbeat_file(
+            hb_name,
+            now=now,
+            stale_multiplier=stale_multiplier,
+            min_fresh_seconds=min_fresh_seconds,
+        )
+
+    def read_dsh_heartbeat(
+        self,
+        *,
+        now: dt.datetime | None = None,
+        stale_multiplier: float = 4.0,
+        min_fresh_seconds: float = 15.0,
+    ) -> dict[str, Any] | None:
+        """Read and evaluate freshness of the DeepSeek Harness (`dsh`) Cordis plugin heartbeat file."""
+        return self._read_heartbeat_file(
+            "_dsh_heartbeat.json",
+            now=now,
+            stale_multiplier=stale_multiplier,
+            min_fresh_seconds=min_fresh_seconds,
+        )
 
     # ------------------------------------------------------------------
     # Logical Agent Address Book (agents.json)

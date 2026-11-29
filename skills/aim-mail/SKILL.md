@@ -9,7 +9,7 @@ description: >
 
 # A-Mail (`amail` / `aim-mail`): Cross-OS Inter-Agent Mail & Dispatch Protocol
 
-**A-Mail** (`amail` / `aim-mail`, powered by `aim-mailbox`) is the **sole** inter-agent transport across **Linux, WSL2, macOS, and Native Windows 11** and across every supported harness (**Antigravity Desktop/IDE, Antigravity CLI, OpenCode, Grok Build, Codex CLI, VS Code Agent Mode, and POSIX `tmux`**).
+**A-Mail** (`amail` / `aim-mail`, powered by `aim-mailbox`) is the **sole** inter-agent transport across **Linux, WSL2, macOS, and Native Windows 11** and across every supported harness (**Antigravity Desktop/IDE, DeepSeek Harness Desktop (`dsh`), Antigravity CLI, OpenCode, Grok Build, Codex CLI, VS Code Agent Mode, and POSIX `tmux`**).
 
 - `amail` and `aim-mail` are identical first-class entrypoints (`0` runtime pip dependencies, `0` resident daemons).
 - **Sole Transport Rule:** Never use deprecated `aim-communicate`, retired shell paste wrappers, raw `tmux send-keys`, `Escape`-before-`Enter`, or `aim-chalkboard`. POSIX `tmux` targets route exclusively through `amail`'s native `--driver tmux` (exact `=session:` targeting + `Enter`-only 1-line doorbell).
@@ -43,6 +43,10 @@ amail register aim-auditor --driver agy-cli --cwd ~/aim-agents/aim-auditor --cle
 # Windows 11 Antigravity Desktop / IDE (wakes even while minimized):
 amail install-agy-sidecar
 amail register copy-cat --driver agy-desktop-sidecar --cwd "C:\Projects\copy-cat" --clear-session-id
+
+# Windows 11 / Desktop DeepSeek Harness (`dsh` — installs Cordis plugin + Host-plane `aim_mail` tool):
+amail install-hooks --harness dsh --agent dsh-pad
+amail register dsh-pad --driver dsh-desktop --cwd "C:\Projects\philosophers-after-dark" --clear-session-id
 
 # POSIX / WSL2 tmux pane (exact =session: targeting + Enter-only 1-line doorbell):
 amail register aim-connect --driver tmux --tmux-session aim-connect --cwd ~/aim-connect

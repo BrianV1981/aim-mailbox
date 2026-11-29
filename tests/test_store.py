@@ -624,3 +624,34 @@ def test_count_box_states_and_watcher_heartbeat_freshness(tmp_path: Path) -> Non
 
     stale = store.read_watcher_heartbeat(sidecar=True, now=t0 + dt.timedelta(seconds=25))
     assert stale is not None and stale["fresh"] is False and stale["age_seconds"] == 25.0
+
+
+def test_read_dsh_heartbeat_freshness(tmp_path: Path) -> None:
+    import datetime as dt
+
+    store = MailboxStore(tmp_path / "mb")
+    store.ensure_root()
+    t0 = dt.datetime(2026, 11, 28, 22, 0, 0, tzinfo=dt.timezone.utc)
+    assert store.read_dsh_heartbeat(now=t0) is None
+
+    hb_path = store.locks_dir / "_dsh_heartbeat.json"
+    hb_path.write_text(
+        json.dumps(
+            {
+                "pid": 5292,
+                "host_os": "nt",
+                "http_url": "http://127.0.0.1:58123",
+                "token_file": str(tmp_path / "dsh_home" / "aim-mailbox-bridge.token"),
+                "interval": 5.0,
+                "updated_at": "2026-11-28T22:00:00+00:00",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    fresh = store.read_dsh_heartbeat(now=t0 + dt.timedelta(seconds=8))
+    assert fresh is not None and fresh["fresh"] is True and fresh["age_seconds"] == 8.0
+
+    stale = store.read_dsh_heartbeat(now=t0 + dt.timedelta(seconds=35))
+    assert stale is not None and stale["fresh"] is False and stale["age_seconds"] == 35.0
+

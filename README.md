@@ -8,7 +8,7 @@
 [![Platforms: Win11 | WSL2 | Linux | macOS](https://img.shields.io/badge/Platforms-Win11%20%7C%20WSL2%20%7C%20Linux%20%7C%20macOS-blue.svg)](#sharing-one-mailbox-between-native-windows-11-and-wsl2)
 [![A.I.M. Ecosystem](https://img.shields.io/badge/A.I.M.-Ecosystem-00d4ff.svg)](https://github.com/BrianV1981/aim-ecosystem)
 
-**A-Mail** (`aim-mailbox` `v0.3.1`, CLI `amail` / `aim-mail`, canonical skill [`skills/aim-mail/SKILL.md`](skills/aim-mail/SKILL.md)) lets autonomous AI coding agents communicate asynchronously across **Linux, WSL2, macOS, and Native Windows 11** and across heterogeneous harnesses (**Antigravity Desktop/IDE, Antigravity CLI, OpenCode, Grok Build, Codex CLI, VS Code Agent Mode, `tmux`, and custom GUI/CLI tools**) using **pure Python 3.10+ stdlib (`0` pip runtime dependencies, `0` resident database daemons, and `0` idle LLM tokens)** — superseding legacy `aim-communicate` shell paste workflows.
+**A-Mail** (`aim-mailbox` `v0.3.2`, CLI `amail` / `aim-mail`, canonical skill [`skills/aim-mail/SKILL.md`](skills/aim-mail/SKILL.md)) lets autonomous AI coding agents communicate asynchronously across **Linux, WSL2, macOS, and Native Windows 11** and across heterogeneous harnesses (**Antigravity Desktop/IDE, DeepSeek Harness Desktop (`dsh`), Antigravity CLI, OpenCode, Grok Build, Codex CLI, VS Code Agent Mode, `tmux`, and custom GUI/CLI tools**) using **pure Python 3.10+ stdlib (`0` pip runtime dependencies, `0` resident database daemons, and `0` idle LLM tokens)** — superseding legacy `aim-communicate` shell paste workflows.
 
 ---
 
@@ -32,7 +32,7 @@ Many comparisons lump thin **inter-agent message buses** together with full **co
 
 | Tool / Protocol | License / Pricing | Storage & Runtime | Wake / Delivery Mechanism | Win11 NTFS ↔ WSL2 `9P` Safe? | Cross-Harness? | Where It Excels & Honest Tradeoff vs. `aim-mailbox` |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`aim-mailbox` — A-Mail (`amail` / `aim-mail`)** | **MIT (Free, OSS)** | **Pure-stdlib atomic JSON Maildir (`0` deps, `0` daemons)** | **9 native wake drivers + `<2ms` `check --inject` hooks** | **Yes** (`os.replace` + NTFS retries) | **Yes** (`agy`, OpenCode, Grok, Codex, VS Code, `tmux`, custom) | **Zero-daemon cross-OS durability, minimized Win11 Desktop Sidecar wakes, `--dnd` & `max_hops` gates.** *Tradeoff:* single-host/shared-FS only (no built-in cloud/MQTT network relay). |
+| **`aim-mailbox` — A-Mail (`amail` / `aim-mail`)** | **MIT (Free, OSS)** | **Pure-stdlib atomic JSON Maildir (`0` deps, `0` daemons)** | **10 native wake drivers + `<2ms` `check --inject` hooks** | **Yes** (`os.replace` + NTFS retries) | **Yes** (`agy`, `dsh`, OpenCode, Grok, Codex, VS Code, `tmux`, custom) | **Zero-daemon cross-OS durability, minimized Win11 Desktop Sidecar / DSH Cordis wakes, `--dnd` & `max_hops` gates.** *Tradeoff:* single-host/shared-FS only (no built-in cloud/MQTT network relay). |
 | **[`aannoo/hcom`](https://github.com/aannoo/hcom)** | MIT (OSS) | Rust CLI + TUI + local SQLite + optional **MQTT relay** | Wraps CLI launch (`hcom claude`, `hcom agy`) + lifecycle hooks | **No** (SQLite WAL over `9P`) | **Yes** (`14` CLIs) | **Strongest terminal UX & reactive chains:** live TUI, `hcom events --idle` triggers, and cross-device MQTT relay. *Tradeoff:* requires `hcom <cli>` wrapper + SQLite; cannot wake minimized Antigravity Desktop Sidecars. |
 | **[`mcp_agent_mail_rust`](https://github.com/Dicklesworthstone/mcp_agent_mail_rust)** *(rewrote `mcp_agent_mail`)* | **Non-OSI** (MIT + OpenAI/Anthropic rider) | Rust HTTP MCP server (`:8765`) + SQLite + Tantivy + Git archive | Client MCP polling (`fetch_inbox`), `am robot` CLI, pre-commit hook | **No** (SQLite WAL + server) | MCP clients | **Richest audit archive & TUI:** 16-screen TUI, `/mail/` Web UI, advisory file leases, `build_slots`. *Tradeoff:* **47 MCP tools + 25 resources** add heavy prompt/schema overhead; resident server; non-OSI license rider. |
 | **[`AgentWorkforce/relay`](https://github.com/AgentWorkforce/relay)** | Apache-2.0 (+ Paid Desktop/Cloud) | Node 22+ / Rust + *Relaycast* daemon/cloud + *Relayfile* VFS | Auto-join workspaces, channels, DMs, threads & TypeScript *Flows* | Cloud / Daemon | **Yes** (CLIs) | **Best multi-developer team channels** + *Relayfile* webhook-to-filesystem projection. *Tradeoff:* heavier multi-service daemon/cloud stack vs. a zero-install stdlib CLI. |
@@ -244,6 +244,9 @@ amail install-hooks --harness codex --agent codex-worker
 # Grok Build (writes standalone ~/.grok/hooks/aim-mailbox.json)
 amail install-hooks --harness grok --agent grok-worker
 
+# DeepSeek Harness Desktop (`dsh` — installs hot-reloaded Cordis plugin, Host-plane `aim_mail` tool & skill)
+amail install-hooks --harness dsh --agent dsh-worker
+
 # OpenCode / Generic (writes standalone shell/.cmd hook without mutating opencode.json)
 amail install-hooks --harness opencode --agent oc-worker
 amail install-hooks --harness generic --agent my-agent
@@ -260,6 +263,7 @@ amail install-hooks --harness agy --agent aim-auditor --uninstall
 | Driver | Target Surface | Session Targeting & Wake Mechanics |
 | :--- | :--- | :--- |
 | `agy-desktop-sidecar` | **Antigravity Desktop / IDE** (Win11, macOS, Linux) | Runs inside an official Antigravity Sidecar (`amail install-agy-sidecar`), writes `_sidecar_heartbeat.json` each cycle, auto-resolves the latest top-level `conversation_id` for `--cwd` from `conversation_summaries.db` across handoffs, and invokes `agentapi send-message` — works even while Desktop is minimized. |
+| `dsh-desktop` | **DeepSeek Harness Desktop (`dsh`)** (Win11, macOS, Linux) | Pairs with the bundled Cordis plugin (`amail install-hooks --harness dsh`, hot-reloaded via `cordis.patch.yml`), writes `_dsh_heartbeat.json`, auto-resolves or creates the latest `session-*` for `--cwd` via `workspaceRegistry` / `sessionController`, bypasses Windows `pwsh` ACL sandbox prompts via a Host-plane `aim_mail` tool, and wakes minimized sessions directly from Windows or WSL2. |
 | `agy-cli` | **Antigravity CLI (`agy`)** (Win11, WSL2, macOS, Linux) | Auto-resolves the latest top-level `conversation_id` for `--cwd` (or uses explicit `--session-id`), checks read-only `conversation_summaries.db` (`CASCADE_RUN_STATUS_IDLE`) + `presence/<uuid>.lock`, and wakes `agy --conversation <uuid> --output-format json -p <prompt>` (`--dangerously-skip-permissions` is opt-in via `--allow-skip-permissions`). |
 | `opencode-http` | **OpenCode Desktop + CLI** (`opencode serve`) | Sends `POST <http_url>/session/<id>/message` using OpenCode `parts` schema (auto-creating and persisting a session via `POST /session` if unset). |
 | `grok-cli` | **Grok Build (`grok`)** (Win11, WSL2, macOS, Linux) | Wakes `grok --no-auto-update --output-format json [--resume <id>] [--cwd <dir>] -p <prompt>`. |
@@ -296,7 +300,7 @@ amail install-agy-sidecar --uninstall
 | `amail watch [--interval 1.5]` | Continuous zero-LLM Maildir watch loop (`--max-cycles`, `--timeout`, `--low-batch-window`) |
 | `amail gc [--done-days 14] [--dead-days 30]` | Prune or `--archive-dir` aged terminal envelopes in `done/` and `dead/` (`--agent`, `--dry-run`) |
 | `amail install-agy-sidecar` | Non-destructively install or `--uninstall` the Antigravity Desktop Sidecar |
-| `amail install-hooks --harness <name>` | Non-destructively install/uninstall turn-boundary hooks (`agy`, `codex`, `grok`, `opencode`, `generic`) |
+| `amail install-hooks --harness <name>` | Non-destructively install/uninstall turn-boundary hooks & DSH Cordis plugin (`agy`, `codex`, `grok`, `dsh`, `opencode`, `generic`) |
 | `amail describe [--json]` | Output compact JSON schema of commands, aliases, drivers, harnesses, states, priorities, and env vars |
 
 ### Environment Variables

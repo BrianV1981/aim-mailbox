@@ -966,3 +966,92 @@ def test_cli_agents_check_human_and_json_e2e(tmp_path: Path) -> None:
     assert payload["summary"]["offline"] == 1
     assert payload["summary"]["dnd"] == 1
     assert payload["summary"]["dead"] == 1
+
+
+def test_cli_dsh_install_hooks_and_wake_fail_closed_e2e(tmp_path: Path) -> None:
+    mb = str(tmp_path / "mb")
+    dsh_home = tmp_path / "dsh_home"
+    desktop_prof = dsh_home / "profiles" / "desktop"
+    desktop_prof.mkdir(parents=True)
+    patch_yml = desktop_prof / "cordis.patch.yml"
+    existing_yaml = (
+        "# User desktop overrides\n"
+        "- id: agent-default-model\n"
+        "  name: \"@deepseek-ai/dsh-agent-default-model\"\n"
+        "  config:\n"
+        "    provider: deepseek-account\n"
+        "    model: deepseek-flash\n"
+    )
+    patch_yml.write_text(existing_yaml, encoding="utf-8")
+
+    # 1. Dry-run leaves cordis.patch.yml untouched
+    r_dry = _run_cli(
+        "install-hooks", "--harness", "dsh", "--agent", "dsh-desk",
+        "--config-dir", str(dsh_home), "--mailbox-dir", mb, "--dry-run", "--json",
+    )
+    assert r_dry.returncode == 0
+    assert json.loads(r_dry.stdout)["dry_run"] is True
+    assert patch_yml.read_text(encoding="utf-8") == existing_yaml
+
+    # 2. Idempotent install preserves existing user entries & comments and writes plugin + skill
+    for _ in range(2):
+        r_inst = _run_cli(
+            "install-hooks", "--harness", "dsh", "--agent", "dsh-desk",
+            "--config-dir", str(dsh_home), "--mailbox-dir", mb, "--json",
+        )
+        assert r_inst.returncode == 0
+    patched_txt = patch_yml.read_text(encoding="utf-8")
+    assert "# User desktop overrides" in patched_txt
+    assert "provider: deepseek-account" in patched_txt
+    assert patched_txt.count("./aim-mailbox-plugin/index.js") == 1
+    assert (desktop_prof / "aim-mailbox-plugin" / "index.js").is_file()
+    assert (desktop_prof / "aim-mailbox-plugin" / "package.json").is_file()
+    assert (dsh_home / "skills" / "aim-mail" / "SKILL.md").is_file()
+
+    # 3. Register dsh-desktop agent with --cwd ONLY -> target=auto(cwd)
+    ws_dir = tmp_path / "pad_proj"
+    ws_dir.mkdir()
+    assert (
+        _run_cli(
+            "register", "dsh-desk", "--driver", "dsh-desktop",
+            "--cwd", str(ws_dir), "--mailbox-dir", mb,
+        ).returncode
+        == 0
+    )
+    r_agents = _run_cli("agents", "--mailbox-dir", mb)
+    assert "target=auto(cwd)" in r_agents.stdout
+
+    # 4. Without running DSH bridge, send --wake fails closed (rc=2, DSH_BRIDGE_UNAVAILABLE, attempts=0)
+    r_fail = _run_cli(
+        "send", "--mailbox-dir", mb,
+        "--from", "wsl-lead", "--to", "dsh-desk",
+        "--body", "ping dsh", "--operator-approved", "--wake",
+    )
+    assert r_fail.returncode == 2
+    assert "DSH_BRIDGE_UNAVAILABLE" in r_fail.stderr
+    r_inb = _run_cli("inbox", "dsh-desk", "--state", "unread", "--mailbox-dir", mb, "--json")
+    msgs = json.loads(r_inb.stdout)["messages"]
+    assert len(msgs) == 1 and msgs[0]["attempts"] == 0
+
+    # With --allow-deferred, exits 0 cleanly
+    r_defer = _run_cli(
+        "send", "--mailbox-dir", mb,
+        "--from", "wsl-lead", "--to", "dsh-desk",
+        "--body", "ping dsh deferred", "--operator-approved", "--wake", "--allow-deferred",
+    )
+    assert r_defer.returncode == 0
+
+    # 5. Uninstall removes plugin + skill + patch block while preserving user YAML intact
+    r_un = _run_cli(
+        "install-hooks", "--harness", "dsh", "--agent", "dsh-desk",
+        "--config-dir", str(dsh_home), "--uninstall", "--json",
+    )
+    assert r_un.returncode == 0
+    assert json.loads(r_un.stdout)["uninstalled"] is True
+    after_txt = patch_yml.read_text(encoding="utf-8")
+    assert "./aim-mailbox-plugin/index.js" not in after_txt
+    assert "# User desktop overrides" in after_txt
+    assert "provider: deepseek-account" in after_txt
+    assert not (desktop_prof / "aim-mailbox-plugin").exists()
+    assert not (dsh_home / "skills" / "aim-mail").exists()
+

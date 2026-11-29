@@ -134,7 +134,7 @@ def pulse_mailbox(
                 continue
 
             if not dry_run:
-                affinity = check_driver_host_affinity(cfg)
+                affinity = check_driver_host_affinity(cfg, store=store, now=ref_now)
                 if affinity is not None:
                     summary["skipped"].append(
                         {

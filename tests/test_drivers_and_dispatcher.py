@@ -72,6 +72,7 @@ def test_dry_run_across_all_supported_drivers(tmp_path: Path) -> None:
     store = MailboxStore(tmp_path / "mailbox")
     configs = [
         ("a-sidecar", {"driver": "agy-desktop-sidecar", "session_id": "uuid-1"}),
+        ("a-dsh", {"driver": "dsh-desktop", "cwd": str(tmp_path)}),
         ("a-cli", {"driver": "agy-cli", "cwd": str(tmp_path)}),
         ("a-http", {"driver": "opencode-http", "http_url": "http://127.0.0.1:4096", "session_id": "ses_1"}),
         ("a-grok", {"driver": "grok-cli", "session_id": "grok-1", "cwd": str(tmp_path)}),
@@ -1218,4 +1219,376 @@ def test_inspect_fleet_health_across_tmux_sidecar_dnd_and_cross_os(
         assert rep_win["agents"]["win-desk"]["status"] == "OFFLINE"
         assert "stale" in rep_win["agents"]["win-desk"]["detail"]
         assert rep_win["agents"]["posix-tmux"]["status"] == "REMOTE_HOST"
+
+
+def test_dsh_desktop_session_resolution_host_affinity_and_fleet_health(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import datetime as dt
+    from aim_mailbox.drivers import inspect_fleet_health, resolve_latest_dsh_session
+
+    dsh_home = tmp_path / "dsh_home"
+    storages = dsh_home / "storages"
+    storages.mkdir(parents=True)
+    (storages / "workspace.json").write_text(
+        json.dumps(
+            {
+                "unit": {"name": "workspace", "version": 2},
+                "global": {
+                    "initialized": True,
+                    "workspaceIds": ["ws-1", "ws-2"],
+                    "archivedSessionIds": ["session-archived-9"],
+                    "pinnedSessionIds": [],
+                    "defaultWorkspaceId": "ws-1",
+                },
+                "tables": {
+                    "workspaces": {
+                        "ws-1": {
+                            "path": r"C:\Projects\philosophers-after-dark",
+                            "title": "philosophers-after-dark",
+                            "sessionIds": [
+                                "session-old-1",
+                                "session-latest-2",
+                                "session-archived-9",
+                            ],
+                            "createdAt": "2026-11-18T10:00:00.000Z",
+                            "updatedAt": "2026-11-28T20:00:00.000Z",
+                        },
+                        "ws-2": {
+                            "path": "/opt/repos/aim-office",
+                            "title": "aim-office",
+                            "sessionIds": ["session-posix-1"],
+                        },
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert (
+        resolve_latest_dsh_session(r"C:\Projects\philosophers-after-dark", dsh_home=dsh_home)
+        == "session-latest-2"
+    )
+    assert (
+        resolve_latest_dsh_session("/mnt/c/Projects/philosophers-after-dark", dsh_home=dsh_home)
+        == "session-latest-2"
+    )
+    assert resolve_latest_dsh_session("/opt/repos/aim-office/", dsh_home=dsh_home) == "session-posix-1"
+    assert resolve_latest_dsh_session(r"C:\Projects\unknown", dsh_home=dsh_home) is None
+
+    # Pre-claim safety: when _dsh_heartbeat.json is absent, pulse skips dsh-desktop with attempts == 0
+    store = MailboxStore(tmp_path / "mb")
+    store.register_agent("dsh-pad", driver="dsh-desktop", cwd=r"C:\Projects\philosophers-after-dark")
+    store.send_envelope(from_agent="wsl-lead", to_agent="dsh-pad", body="ping dsh", operator_approved=True)
+
+    for _ in range(4):
+        s_skip = pulse_mailbox(store)
+        assert s_skip["dispatched"] == []
+        assert s_skip["failed"] == []
+        assert s_skip["quarantined"] == []
+        assert len(s_skip["skipped"]) == 1
+        assert s_skip["skipped"][0]["reason"] == "DSH_BRIDGE_UNAVAILABLE"
+
+    unread = store.list_inbox("dsh-pad", state="unread")
+    assert len(unread) == 1 and unread[0]["attempts"] == 0
+
+    rep_off = inspect_fleet_health(store)
+    assert rep_off["agents"]["dsh-pad"]["status"] == "OFFLINE"
+    assert rep_off["agents"]["dsh-pad"]["target"] == "auto(cwd)"
+
+    # Fresh Windows _dsh_heartbeat.json flips Windows dsh-desktop target to ONLINE while rejecting pure-POSIX cwd
+    t0 = dt.datetime(2026, 11, 28, 22, 0, 0, tzinfo=dt.timezone.utc)
+    (store.locks_dir / "_dsh_heartbeat.json").write_text(
+        json.dumps(
+            {
+                "pid": 5292,
+                "host_os": "nt",
+                "http_url": "http://127.0.0.1:58999",
+                "token_file": str(dsh_home / "aim-mailbox-bridge.token"),
+                "interval": 5.0,
+                "updated_at": "2026-11-28T22:00:00+00:00",
+            }
+        ),
+        encoding="utf-8",
+    )
+    store.register_agent("dsh-posix-only", driver="dsh-desktop", cwd="/opt/repos/aim-office")
+    rep_on = inspect_fleet_health(store, now=t0 + dt.timedelta(seconds=2))
+    assert rep_on["agents"]["dsh-pad"]["status"] == "ONLINE"
+    assert "dsh pid=5292 host=nt" in rep_on["agents"]["dsh-pad"]["detail"]
+    assert rep_on["agents"]["dsh-posix-only"]["status"] == "OFFLINE"
+    assert monkeypatch is not None
+
+
+def test_dsh_cordis_plugin_bridge_tool_and_prestep_live_node_e2e(tmp_path: Path) -> None:
+    import subprocess
+    import urllib.error
+    import urllib.request
+
+    node_bin = shutil.which("node")
+    if node_bin is None:
+        pytest.skip("node binary not installed on host")
+
+    from aim_mailbox.hooks import install_hooks
+
+    mb = tmp_path / "mb"
+    dsh_home = tmp_path / "dsh_home"
+    ws_existing = tmp_path / "ws_existing"
+    ws_fresh = tmp_path / "ws_fresh"
+    ws_existing.mkdir(parents=True)
+    ws_fresh.mkdir(parents=True)
+
+    inst = install_hooks(
+        harness="dsh",
+        agent_id="dsh-worker",
+        mailbox_dir=mb,
+        config_dir=dsh_home,
+    )
+    assert inst["installed"] is True
+    plugin_js = dsh_home / "profiles" / "desktop" / "aim-mailbox-plugin" / "index.js"
+    plugin_pkg = dsh_home / "profiles" / "desktop" / "aim-mailbox-plugin" / "package.json"
+    skill_md = dsh_home / "skills" / "aim-mail" / "SKILL.md"
+    assert plugin_js.is_file()
+    assert plugin_pkg.is_file()
+    assert skill_md.is_file()
+
+    store = MailboxStore(mb)
+    store.register_agent("dsh-worker", driver="dsh-desktop", cwd=str(ws_existing))
+    store.register_agent("dsh-fresh", driver="dsh-desktop", cwd=str(ws_fresh))
+
+    # Boot the REAL generated Cordis plugin inside Node.js with a faithful mock Cordis Host context
+    events_log = tmp_path / "dsh_events.jsonl"
+    cmd_pipe = tmp_path / "node_cmd.txt"
+    cmd_done = tmp_path / "node_done.json"
+    harness_js = tmp_path / "run_dsh_plugin.mjs"
+    harness_js.write_text(
+        f"""
+import fs from "node:fs";
+import {{ pathToFileURL }} from "node:url";
+
+const plugin = await import(pathToFileURL({json.dumps(str(plugin_js))}).href);
+const logEvent = (obj) => fs.appendFileSync({json.dumps(str(events_log))}, JSON.stringify(obj) + "\\n");
+
+const toolsMap = new Map();
+const skillsList = [];
+const listeners = new Map();
+const disposers = [];
+let mintedCounter = 0;
+
+const workspaces = [
+  {{
+    id: "ws-existing",
+    path: fs.realpathSync({json.dumps(str(ws_existing))}),
+    sessionIds: ["session-existing-1"],
+  }},
+];
+
+const ctx = {{
+  tools: {{
+    register(def) {{
+      toolsMap.set(def.name, def);
+      return () => toolsMap.delete(def.name);
+    }},
+  }},
+  skills: {{
+    register(skill) {{
+      skillsList.push(skill);
+      return () => {{}};
+    }},
+  }},
+  agents: {{
+    list() {{
+      return [{{ id: "session-existing-1", status: "idle" }}];
+    }},
+    get(id) {{
+      return id === "session-existing-1" ? {{ id, status: "idle" }} : undefined;
+    }},
+  }},
+  sessions: {{
+    get(id) {{
+      if (id === "session-existing-1") {{
+        return {{ header: {{ id, cwd: fs.realpathSync({json.dumps(str(ws_existing))}), origin: "user" }} }};
+      }}
+      return undefined;
+    }},
+    list() {{
+      return [{{ header: {{ id: "session-existing-1", cwd: fs.realpathSync({json.dumps(str(ws_existing))}), origin: "user" }} }}];
+    }},
+  }},
+  workspaceRegistry: {{
+    archivedSessionIds: [],
+    list() {{
+      return workspaces;
+    }},
+  }},
+  sessionController: {{
+    commands: {{
+      async create(req) {{
+        mintedCounter += 1;
+        const sid = `session-minted-${{mintedCounter}}`;
+        logEvent({{ kind: "create", req, sessionId: sid }});
+        return {{ sessionId: sid }};
+      }},
+      async prompt(req, source) {{
+        logEvent({{ kind: "prompt", req, source }});
+        return {{ accepted: true }};
+      }},
+    }},
+  }},
+  on(event, fn) {{
+    const arr = listeners.get(event) ?? [];
+    arr.push(fn);
+    listeners.set(event, arr);
+    return () => {{}};
+  }},
+  effect(fn) {{
+    const disp = fn();
+    if (typeof disp === "function") disposers.push(disp);
+    return disp;
+  }},
+}};
+
+await plugin.apply(ctx, {{
+  mailboxDir: {json.dumps(str(mb))},
+  agentId: "dsh-worker",
+  pythonExe: {json.dumps(sys.executable)},
+  pkgSrcRoot: {json.dumps(str(Path(__file__).resolve().parent.parent / "src"))},
+  heartbeatIntervalMs: 1000,
+}});
+
+logEvent({{ kind: "booted", tools: [...toolsMap.keys()], skills: skillsList.map((s) => s.name) }});
+
+const timer = setInterval(async () => {{
+  if (!fs.existsSync({json.dumps(str(cmd_pipe))})) return;
+  const raw = fs.readFileSync({json.dumps(str(cmd_pipe))}, "utf8").trim();
+  fs.unlinkSync({json.dumps(str(cmd_pipe))});
+  const cmd = JSON.parse(raw);
+  try {{
+    if (cmd.op === "tool") {{
+      const tool = toolsMap.get("aim_mail");
+      const res = await tool.execute(cmd.args, {{ agent: {{ id: "session-existing-1" }} }});
+      fs.writeFileSync({json.dumps(str(cmd_done))}, JSON.stringify({{ ok: true, res }}));
+    }} else if (cmd.op === "prestep") {{
+      const fns = listeners.get("agent/pre-step") ?? [];
+      let decision = {{ kind: "enter", messages: [] }};
+      const runChain = async (idx) => {{
+        if (idx >= fns.length) return decision;
+        return await fns[idx](
+          {{
+            agent: {{
+              id: "session-existing-1",
+              session: {{ header: {{ id: "session-existing-1", cwd: fs.realpathSync({json.dumps(str(ws_existing))}) }} }},
+            }},
+            messages: [],
+            signal: new AbortController().signal,
+          }},
+          () => runChain(idx + 1)
+        );
+      }};
+      const out = await runChain(0);
+      fs.writeFileSync({json.dumps(str(cmd_done))}, JSON.stringify({{ ok: true, messages: out.messages }}));
+    }} else if (cmd.op === "shutdown") {{
+      clearInterval(timer);
+      for (const d of disposers) await d();
+      fs.writeFileSync({json.dumps(str(cmd_done))}, JSON.stringify({{ ok: true }}));
+      process.exit(0);
+    }}
+  }} catch (err) {{
+    fs.writeFileSync({json.dumps(str(cmd_done))}, JSON.stringify({{ ok: false, error: String(err?.message || err) }}));
+  }}
+}}, 40);
+""",
+        encoding="utf-8",
+    )
+
+    proc = subprocess.Popen(
+        [node_bin, str(harness_js)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        hb_file = mb / "locks" / "_dsh_heartbeat.json"
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not hb_file.is_file():
+            time.sleep(0.05)
+        assert hb_file.is_file(), f"DSH plugin failed to start; stderr={proc.stderr.read() if proc.poll() is not None else ''}"
+        hb = json.loads(hb_file.read_text(encoding="utf-8"))
+        assert hb["http_url"].startswith("http://127.0.0.1:")
+        assert Path(hb["token_file"]).is_file()
+
+        # 1. Unauthenticated POST /wake must be rejected with 401
+        unauth_req = urllib.request.Request(
+            f"{hb['http_url']}/wake",
+            data=b'{"prompt":"hi"}',
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(unauth_req, timeout=3.0)
+        assert exc_info.value.code == 401
+
+        def _send_node_cmd(payload: dict[str, Any]) -> dict[str, Any]:
+            if cmd_done.exists():
+                cmd_done.unlink()
+            cmd_pipe.write_text(json.dumps(payload), encoding="utf-8")
+            wait_until = time.monotonic() + 10.0
+            while time.monotonic() < wait_until and not cmd_done.is_file():
+                time.sleep(0.03)
+            assert cmd_done.is_file()
+            return json.loads(cmd_done.read_text(encoding="utf-8"))
+
+        # 2. Pre-step hook injects unread notice when unread mail exists, and deduplicates repeat step
+        m_pre = store.send_envelope(from_agent="lead", to_agent="dsh-worker", body="check prestep", operator_approved=True)
+        pre1 = _send_node_cmd({"op": "prestep"})
+        assert pre1["ok"] is True and len(pre1["messages"]) == 1
+        assert "AIM-MAILBOX" in pre1["messages"][0]["content"][0]["text"]
+        pre2 = _send_node_cmd({"op": "prestep"})
+        assert pre2["ok"] is True and pre2["messages"] == []
+
+        # 3. pulse_mailbox wakes existing workspace session AND auto-mints session for fresh workspace
+        s_wake1 = pulse_mailbox(store, agent_id="dsh-worker")
+        assert len(s_wake1["dispatched"]) == 1
+        assert s_wake1["dispatched"][0]["result"]["resolved_session_id"] == "session-existing-1"
+        assert "session_id" not in (store.get_agent("dsh-worker") or {})
+
+        store.send_envelope(from_agent="lead", to_agent="dsh-fresh", body="fresh ws wake", ack_required=False, operator_approved=True)
+        s_wake2 = pulse_mailbox(store, agent_id="dsh-fresh")
+        assert len(s_wake2["dispatched"]) == 1
+        assert s_wake2["dispatched"][0]["result"]["resolved_session_id"] == "session-minted-1"
+
+        # 4. Host-plane aim_mail tool reads & ACKs mail cleanly while rejecting forbidden verbs / --mailbox-dir overrides
+        t_read = _send_node_cmd({"op": "tool", "args": {"subcommand": "read", "args": ["dsh-worker", m_pre["id"]]}})
+        assert t_read["ok"] is True and "check prestep" in t_read["res"]["stdout"]
+
+        t_ack = _send_node_cmd({"op": "tool", "args": {"subcommand": "ack", "args": ["dsh-worker", m_pre["id"], "--note", "done via dsh tool"]}})
+        assert t_ack["ok"] is True and t_ack["res"]["exitCode"] == 0
+        assert len(store.list_inbox("dsh-worker", state="done")) == 1
+
+        t_bad_verb = _send_node_cmd({"op": "tool", "args": {"subcommand": "install-hooks", "args": []}})
+        assert t_bad_verb["ok"] is False
+
+        t_bad_flag = _send_node_cmd({"op": "tool", "args": {"subcommand": "inbox", "args": ["dsh-worker", "--mailbox-dir", "/tmp/evil"]}})
+        assert t_bad_flag["ok"] is False
+
+        # 5. Clean shutdown disposes HTTP bridge and unlinks _dsh_heartbeat.json
+        shut = _send_node_cmd({"op": "shutdown"})
+        assert shut["ok"] is True
+        proc.wait(timeout=5.0)
+        assert not hb_file.exists()
+
+        ev_lines = [json.loads(ln) for ln in events_log.read_text(encoding="utf-8").splitlines()]
+        boot_ev = next(e for e in ev_lines if e["kind"] == "booted")
+        assert "aim_mail" in boot_ev["tools"]
+        assert "aim-mail" in boot_ev["skills"]
+        prompt_evs = [e for e in ev_lines if e["kind"] == "prompt"]
+        assert len(prompt_evs) == 2
+        assert prompt_evs[0]["req"]["sessionId"] == "session-existing-1"
+        assert prompt_evs[0]["req"]["mode"] == "queue"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=3.0)
+
 

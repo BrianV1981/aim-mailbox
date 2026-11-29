@@ -33,6 +33,7 @@ from .store import (
 DRIVER_NAMES = (
     "none",
     "agy-desktop-sidecar",
+    "dsh-desktop",
     "agy-cli",
     "opencode-http",
     "grok-cli",
@@ -41,10 +42,16 @@ DRIVER_NAMES = (
     "tmux",
     "command",
 )
-ASYNC_WAKE_DRIVERS = frozenset({"agy-desktop-sidecar", "tmux", "vscode-chat", "command"})
+ASYNC_WAKE_DRIVERS = frozenset({"agy-desktop-sidecar", "dsh-desktop", "tmux", "vscode-chat", "command"})
 
 
-def build_wake_prompt(agent_id: str, envelopes: list[dict[str, Any]], mailbox_dir: Path) -> str:
+def build_wake_prompt(
+    agent_id: str,
+    envelopes: list[dict[str, Any]],
+    mailbox_dir: Path,
+    *,
+    driver: str | None = None,
+) -> str:
     safe_agent = validate_agent_id(agent_id)
     safe_ids = [validate_message_id(str(e["id"]), allow_json_ext=False) for e in envelopes]
     safe_senders = sorted({validate_agent_id(str(e.get("from") or "unknown")) for e in envelopes})
@@ -52,6 +59,14 @@ def build_wake_prompt(agent_id: str, envelopes: list[dict[str, Any]], mailbox_di
     senders = ", ".join(safe_senders)
     count = len(envelopes)
     urgent_tag = "[URGENT]" if any(str(e.get("priority") or "normal").lower() == "urgent" for e in envelopes) else ""
+    if driver == "dsh-desktop":
+        return (
+            f"[AIM-MAILBOX WAKEUP]{urgent_tag} Agent '{safe_agent}' has {count} pending message(s) "
+            f"from {senders} (id: {ids}). "
+            f"Call the `aim_mail` tool (`{{\"subcommand\": \"inbox\", \"args\": [\"{safe_agent}\", \"--state\", \"active\"]}}`), "
+            f"read each message (`{{\"subcommand\": \"read\", \"args\": [\"{safe_agent}\", \"<id>\"]}}`), "
+            f"complete authorized tasks, and acknowledge (`reply` or `ack`)."
+        )
     return (
         f"[AIM-MAILBOX WAKEUP]{urgent_tag} Agent '{safe_agent}' has {count} pending message(s) "
         f"from {senders} (id: {ids}). "
@@ -140,10 +155,33 @@ def _is_windows_drive_path(raw: str) -> bool:
     return bool(re.match(r"^[A-Za-z]:(?:[\\/]|$)", text) or re.match(r"^\\\\[^\\]+", text))
 
 
+def _translate_local_bridge_path(raw_path: str) -> str:
+    """Translate Windows `<drive>:\\...` <-> WSL2 `/mnt/<drive>/...` paths without instantiating `pathlib.Path`."""
+    text = (raw_path or "").strip()
+    if not text or os.path.isfile(text):
+        return text
+    if os.name != "nt":
+        m_win = re.match(r"^([A-Za-z]):[\\/](.*)$", text)
+        if m_win:
+            cand = f"/mnt/{m_win.group(1).lower()}/{m_win.group(2).replace(chr(92), '/')}"
+            if os.path.isfile(cand):
+                return cand
+    else:
+        m_wsl = re.match(r"^/mnt/([A-Za-z])(?:/(.*))?$", text.replace("\\", "/"))
+        if m_wsl:
+            rest = (m_wsl.group(2) or "").replace("/", "\\")
+            cand = f"{m_wsl.group(1).upper()}:\\{rest}"
+            if os.path.isfile(cand):
+                return cand
+    return text
+
+
 def check_driver_host_affinity(
     agent_cfg: dict[str, Any],
     *,
     host_os: str | None = None,
+    store: MailboxStore | None = None,
+    now: Any = None,
 ) -> dict[str, str] | None:
     """
     Check whether `agent_cfg`'s wake driver can execute on the current OS/runtime host.
@@ -158,6 +196,51 @@ def check_driver_host_affinity(
     raw_cwd = str(agent_cfg.get("cwd") or "").strip()
     explicit_bin = str(agent_cfg.get("binary") or "").strip()
     has_local_explicit_bin = bool(explicit_bin and os.path.isfile(explicit_bin))
+
+    if driver == "dsh-desktop":
+        explicit_url = str(agent_cfg.get("http_url") or "").strip()
+        if explicit_url:
+            return None
+        if store is not None:
+            dsh_hb = store.read_dsh_heartbeat(now=now)
+            if not dsh_hb or not dsh_hb.get("fresh"):
+                return {
+                    "reason": "DSH_BRIDGE_UNAVAILABLE",
+                    "detail": (
+                        "DeepSeek Harness plugin heartbeat is not active "
+                        "(open DeepSeek Harness Desktop and run `amail install-hooks --harness dsh`)"
+                    ),
+                }
+            hb_os = str(dsh_hb.get("host_os") or "")
+            if raw_cwd and _is_pure_posix_path(raw_cwd) and hb_os == "nt":
+                return {
+                    "reason": "HOST_MISMATCH",
+                    "detail": f"cwd {raw_cwd!r} is a POSIX path while DeepSeek Harness bridge runs on Windows",
+                }
+            if raw_cwd and _is_windows_drive_path(raw_cwd) and hb_os and hb_os != "nt":
+                return {
+                    "reason": "HOST_MISMATCH",
+                    "detail": f"cwd {raw_cwd!r} is a Windows path while DeepSeek Harness bridge runs on POSIX",
+                }
+            tok_raw = str(dsh_hb.get("token_file") or "").strip()
+            if tok_raw and not os.path.isfile(_translate_local_bridge_path(tok_raw)):
+                return {
+                    "reason": "HOST_MISMATCH",
+                    "detail": f"DeepSeek Harness bridge token file {tok_raw!r} is inaccessible from this host",
+                }
+            return None
+
+        if eff_os == "nt" and raw_cwd and _is_pure_posix_path(raw_cwd):
+            return {
+                "reason": "HOST_MISMATCH",
+                "detail": f"driver 'dsh-desktop' cwd {raw_cwd!r} is a POSIX path on Windows host",
+            }
+        if eff_os != "nt" and raw_cwd and _is_windows_drive_path(raw_cwd) and not os.path.isdir("/mnt/c"):
+            return {
+                "reason": "HOST_MISMATCH",
+                "detail": f"driver 'dsh-desktop' cwd {raw_cwd!r} is a Windows path on POSIX host",
+            }
+        return None
 
     if driver == "agy-desktop-sidecar":
         if not os.environ.get("ANTIGRAVITY_LS_ADDRESS"):
@@ -269,6 +352,50 @@ def check_driver_host_affinity(
                 "reason": "HOST_MISMATCH",
                 "detail": f"command cwd {raw_cwd!r} is a Windows path on POSIX host",
             }
+    return None
+
+
+def resolve_latest_dsh_session(
+    cwd: str,
+    *,
+    dsh_home: str | Path | None = None,
+    home_dir: Path | None = None,
+) -> str | None:
+    """Resolve the latest non-archived DeepSeek Harness `session-*` matching `cwd` from `storages/workspace.json`."""
+    target_key = _normalize_workspace_key(cwd)
+    if not target_key:
+        return None
+
+    base_home = home_dir or Path.home()
+    root = Path(dsh_home).expanduser() if dsh_home is not None else Path(os.environ.get("DSH_HOME") or (base_home / ".dsh"))
+    ws_json = root / "storages" / "workspace.json"
+    if not ws_json.is_file():
+        return None
+
+    try:
+        data = json.loads(ws_json.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        global_cfg = data.get("global") if isinstance(data.get("global"), dict) else {}
+        archived_raw = global_cfg.get("archivedSessionIds")
+        archived = {str(x) for x in archived_raw} if isinstance(archived_raw, list) else set()
+        tables = data.get("tables") if isinstance(data.get("tables"), dict) else {}
+        workspaces = tables.get("workspaces") if isinstance(tables.get("workspaces"), dict) else {}
+
+        for ws in workspaces.values():
+            if not isinstance(ws, dict):
+                continue
+            ws_path = str(ws.get("path") or "").strip()
+            if not ws_path or _normalize_workspace_key(ws_path) != target_key:
+                continue
+            sids = ws.get("sessionIds")
+            if not isinstance(sids, list):
+                continue
+            eligible = [str(s).strip() for s in sids if str(s).strip() and str(s).strip() not in archived]
+            if eligible:
+                return validate_session_id(eligible[-1])
+    except (OSError, json.JSONDecodeError, MailboxError):
+        return None
     return None
 
 
@@ -592,7 +719,7 @@ def _dispatch_wake_inner(
     on_session_created: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     agent_id = validate_agent_id(str(agent_cfg["agent_id"]))
-    prompt = build_wake_prompt(agent_id, envelopes, mailbox_dir)
+    prompt = build_wake_prompt(agent_id, envelopes, mailbox_dir, driver=driver)
     cwd = agent_cfg.get("cwd") or None
     raw_sid = str(agent_cfg.get("session_id") or "").strip()
     session_id = validate_session_id(raw_sid) if raw_sid else None
@@ -603,6 +730,127 @@ def _dispatch_wake_inner(
             "driver": driver,
             "delivered_at": utc_iso(),
         }
+
+    if driver == "dsh-desktop":
+        explicit_url = str(agent_cfg.get("http_url") or "").strip()
+        store_for_hb = MailboxStore(mailbox_dir)
+        dsh_hb = store_for_hb.read_dsh_heartbeat()
+        raw_base_url = explicit_url or str((dsh_hb or {}).get("http_url") or "")
+        resolved_dynamically = False
+        target_sid = session_id
+        if not target_sid and cwd:
+            dsh_home_hint = (dsh_hb or {}).get("dsh_home")
+            target_sid = resolve_latest_dsh_session(str(cwd), dsh_home=dsh_home_hint)
+            resolved_dynamically = target_sid is not None
+
+        if dry_run:
+            preview_url = f"{raw_base_url}/wake" if raw_base_url else "http://127.0.0.1:<dsh-bridge>/wake"
+            out_dsh_dry: dict[str, Any] = {
+                "status": "DRY_RUN",
+                "driver": driver,
+                "command": [preview_url],
+                "delivered_at": utc_iso(),
+            }
+            if resolved_dynamically and target_sid:
+                out_dsh_dry["resolved_session_id"] = target_sid
+            return out_dsh_dry
+
+        if not explicit_url and (not dsh_hb or not dsh_hb.get("fresh") or not raw_base_url):
+            return {
+                "status": "FAILED",
+                "driver": driver,
+                "returncode": 1,
+                "stderr": (
+                    "DeepSeek Harness bridge heartbeat is missing or stale. "
+                    "Install with `amail install-hooks --harness dsh` and ensure DeepSeek Harness Desktop is open."
+                ),
+                "delivered_at": utc_iso(),
+            }
+        if not session_id and not cwd:
+            return {
+                "status": "FAILED",
+                "driver": driver,
+                "returncode": 1,
+                "stderr": f"Agent '{agent_id}' with driver 'dsh-desktop' requires --cwd (<workspace>) or --session-id (<session_id>).",
+                "delivered_at": utc_iso(),
+            }
+
+        base_url = validate_http_url(raw_base_url)
+        headers_dsh = {"Content-Type": "application/json"}
+        tok_raw = str((dsh_hb or {}).get("token_file") or "").strip()
+        if tok_raw:
+            tok_local = _translate_local_bridge_path(tok_raw)
+            if not os.path.isfile(tok_local):
+                return {
+                    "status": "FAILED",
+                    "driver": driver,
+                    "command": [f"{base_url}/wake"],
+                    "returncode": 1,
+                    "stderr": f"DeepSeek Harness bridge token file {tok_raw!r} not found.",
+                    "delivered_at": utc_iso(),
+                }
+            with open(tok_local, "r", encoding="utf-8") as fh_tok:
+                headers_dsh["Authorization"] = f"Bearer {fh_tok.read().strip()}"
+
+        wake_url = f"{base_url}/wake"
+        wake_payload = {
+            "agent_id": agent_id,
+            "cwd": str(cwd) if cwd else None,
+            "session_id": session_id,
+            "prompt": prompt,
+        }
+        try:
+            req_dsh = urllib.request.Request(
+                wake_url,
+                data=json.dumps(wake_payload).encode("utf-8"),
+                headers=headers_dsh,
+                method="POST",
+            )
+            with urllib.request.urlopen(req_dsh, timeout=min(30.0, timeout)) as resp:
+                body_txt = resp.read().decode("utf-8", errors="replace")
+                status_code = resp.status
+            parsed_dsh = _extract_json_dict(body_txt) or {}
+            returned_sid_raw = str(parsed_dsh.get("session_id") or target_sid or "").strip()
+            returned_sid = validate_session_id(returned_sid_raw) if returned_sid_raw else None
+            dyn_flag = bool(parsed_dsh.get("resolved_dynamically", resolved_dynamically))
+            out_dsh: dict[str, Any] = {
+                "status": "DELIVERED" if (200 <= status_code < 300 and parsed_dsh.get("ok") is not False) else "FAILED",
+                "driver": driver,
+                "command": [wake_url],
+                "returncode": 0 if (200 <= status_code < 300 and parsed_dsh.get("ok") is not False) else 1,
+                "stdout": body_txt,
+                "stderr": "" if parsed_dsh.get("ok") is not False else str(parsed_dsh.get("error") or ""),
+                "session_id": None if dyn_flag else returned_sid,
+                "delivered_at": utc_iso(),
+            }
+            if dyn_flag and returned_sid:
+                out_dsh["resolved_session_id"] = returned_sid
+            return out_dsh
+        except urllib.error.HTTPError as exc:
+            err_txt = ""
+            try:
+                err_txt = exc.read().decode("utf-8", errors="replace")
+            except OSError:
+                pass
+            return {
+                "status": "FAILED",
+                "driver": driver,
+                "command": [wake_url],
+                "returncode": exc.code or 1,
+                "stdout": err_txt,
+                "stderr": f"HTTP {exc.code}: {err_txt or exc.reason}",
+                "delivered_at": utc_iso(),
+            }
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            return {
+                "status": "FAILED",
+                "driver": driver,
+                "command": [wake_url],
+                "returncode": 1,
+                "stdout": "",
+                "stderr": str(exc),
+                "delivered_at": utc_iso(),
+            }
 
     if driver == "agy-desktop-sidecar":
         resolved_dynamically = False
@@ -1164,6 +1412,7 @@ def inspect_fleet_health(
     agents = store.load_agents()
     sidecar_hb = store.read_watcher_heartbeat(sidecar=True, now=ref_now)
     watch_hb = store.read_watcher_heartbeat(sidecar=False, now=ref_now)
+    dsh_hb = store.read_dsh_heartbeat(now=ref_now)
 
     tmux_sessions: dict[str, str] = {}
     needs_default_tmux = any(
@@ -1208,7 +1457,7 @@ def inspect_fleet_health(
             totals["dnd"] += 1
 
         target = cfg.get("session_id") or cfg.get("tmux_session") or cfg.get("http_url")
-        if not target and drv in ("agy-desktop-sidecar", "agy-cli") and cfg.get("cwd"):
+        if not target and drv in ("agy-desktop-sidecar", "agy-cli", "dsh-desktop") and cfg.get("cwd"):
             target = "auto(cwd)"
         target = str(target or "-")
 
@@ -1260,6 +1509,32 @@ def inspect_fleet_health(
             else:
                 presence = "OFFLINE"
                 detail = "no active sidecar heartbeat"
+
+        elif drv == "dsh-desktop":
+            explicit_url = str(cfg.get("http_url") or "").strip()
+            if explicit_url:
+                reachable, tcp_detail = _probe_tcp_endpoint(explicit_url)
+                presence = "ONLINE" if reachable else "OFFLINE"
+                detail = tcp_detail
+            else:
+                raw_cwd = str(cfg.get("cwd") or "").strip()
+                target_needs_nt = bool(raw_cwd and _is_windows_drive_path(raw_cwd))
+                target_needs_posix = bool(raw_cwd and _is_pure_posix_path(raw_cwd))
+                hb_os = str((dsh_hb or {}).get("host_os") or "")
+                hb_matches_target = bool(
+                    dsh_hb
+                    and (not target_needs_nt or hb_os == "nt")
+                    and (not target_needs_posix or hb_os != "nt")
+                )
+                if hb_matches_target and dsh_hb and dsh_hb.get("fresh"):
+                    presence = "ONLINE"
+                    detail = f"dsh pid={dsh_hb.get('pid')} host={hb_os} ({dsh_hb.get('age_seconds')}s ago)"
+                elif hb_matches_target and dsh_hb:
+                    presence = "OFFLINE"
+                    detail = f"dsh plugin heartbeat stale ({dsh_hb.get('age_seconds')}s ago)"
+                else:
+                    presence = "OFFLINE"
+                    detail = "no active dsh plugin heartbeat"
 
         elif drv == "opencode-http":
             url = str(cfg.get("http_url") or "http://127.0.0.1:4096")
@@ -1325,6 +1600,7 @@ def inspect_fleet_health(
         "mailbox_dir": str(store.root),
         "sidecar_heartbeat": sidecar_hb,
         "watch_heartbeat": watch_hb,
+        "dsh_heartbeat": dsh_hb,
         "summary": totals,
         "agents": entries,
     }

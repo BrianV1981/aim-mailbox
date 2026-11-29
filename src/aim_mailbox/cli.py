@@ -131,7 +131,7 @@ def cmd_agents(args: argparse.Namespace) -> int:
     for aid, cfg in sorted(agents.items()):
         drv = str(cfg.get("driver", "none"))
         sid = cfg.get("session_id") or cfg.get("tmux_session") or cfg.get("http_url")
-        if not sid and drv in ("agy-desktop-sidecar", "agy-cli") and cfg.get("cwd"):
+        if not sid and drv in ("agy-desktop-sidecar", "agy-cli", "dsh-desktop") and cfg.get("cwd"):
             sid = "auto(cwd)"
         sid = sid or "-"
         cwd = cfg.get("cwd") or "-"
@@ -166,10 +166,14 @@ def _evaluate_wake_exit_code(
         and (target_message_id is None or d.get("message_id") == target_message_id)
     ]
     remote_skipped = [
-        s for s in skipped if s.get("reason") in ("HOST_MISMATCH", "SIDECAR_CONTEXT_REQUIRED")
+        s
+        for s in skipped
+        if s.get("reason") in ("HOST_MISMATCH", "SIDECAR_CONTEXT_REQUIRED", "DSH_BRIDGE_UNAVAILABLE")
     ]
     hard_skipped = [
-        s for s in skipped if s.get("reason") not in ("HOST_MISMATCH", "SIDECAR_CONTEXT_REQUIRED")
+        s
+        for s in skipped
+        if s.get("reason") not in ("HOST_MISMATCH", "SIDECAR_CONTEXT_REQUIRED", "DSH_BRIDGE_UNAVAILABLE")
     ]
     if allow_deferred and (deferred or remote_skipped) and not approval_blocked and not hard_skipped:
         return 0
@@ -189,6 +193,12 @@ def _evaluate_wake_exit_code(
                 f"target agent '{target_agent}' requires Antigravity Desktop Sidecar context "
                 f"({skip_reason}: {skip_detail or 'ANTIGRAVITY_LS_ADDRESS is unset'}); "
                 "omit --wake or pass --allow-deferred when Sidecar watch is active"
+            )
+        elif skip_reason == "DSH_BRIDGE_UNAVAILABLE":
+            reason = (
+                f"target agent '{target_agent}' requires active DeepSeek Harness Desktop bridge "
+                f"({skip_reason}: {skip_detail or 'no active _dsh_heartbeat.json'}); "
+                "omit --wake or pass --allow-deferred to queue until DeepSeek Harness opens"
             )
         elif skip_reason == "HOST_MISMATCH":
             reason = (

@@ -10,7 +10,7 @@ from typing import Any
 
 from .store import MailboxError, _chmod_safe, _unlink_with_retry, validate_agent_id, write_json_atomic
 
-HARNESS_NAMES = ("agy", "opencode", "codex", "grok", "generic")
+HARNESS_NAMES = ("agy", "opencode", "codex", "grok", "dsh", "generic")
 
 
 def _resolve_aim_bin(aim_bin: str | None = None) -> str:
@@ -134,6 +134,16 @@ def install_hooks(
     h_name = str(harness).strip().lower()
     if h_name not in HARNESS_NAMES:
         raise MailboxError(f"Unsupported harness {harness!r}; choose from {', '.join(HARNESS_NAMES)}.")
+
+    if h_name == "dsh":
+        from .dsh_plugin import install_dsh_plugin
+
+        return install_dsh_plugin(
+            agent_id=agent_id,
+            mailbox_dir=mailbox_dir,
+            config_dir=config_dir,
+            dry_run=dry_run,
+        )
 
     aid = validate_agent_id(agent_id)
     base_dir, target_path = _resolve_target_path(
@@ -285,6 +295,15 @@ def uninstall_hooks(
     h_name = str(harness).strip().lower()
     if h_name not in HARNESS_NAMES:
         raise MailboxError(f"Unsupported harness {harness!r}; choose from {', '.join(HARNESS_NAMES)}.")
+
+    if h_name == "dsh":
+        from .dsh_plugin import uninstall_dsh_plugin
+
+        return uninstall_dsh_plugin(
+            agent_id=agent_id,
+            config_dir=config_dir,
+            dry_run=dry_run,
+        )
 
     aid = validate_agent_id(agent_id)
     base_dir, target_path = _resolve_target_path(

@@ -2,6 +2,11 @@
 
 All notable changes to `aim-mailbox` are documented in this file.
 
+## [0.3.2] - 2026-11-28
+
+### Added
+- **DeepSeek Harness Desktop (`dsh`) Cordis Plugin, `dsh-desktop` Driver & `--harness dsh` Installer (`#23`):** Added bundled zero-dependency Node ESM Cordis plugin (`src/aim_mailbox/dsh_plugin.py`) installed/uninstalled non-destructively via `amail install-hooks --harness dsh` (`<= 15` CLI subcommands preserved) into `<dsh_home>/profiles/desktop/cordis.patch.yml` (hot-reloaded live by `@deepseek-ai/dsh-hmr`) plus `<dsh_home>/skills/aim-mail/SKILL.md`. Provides an authenticated loopback `POST /wake` bridge (`<dsh_home>/aim-mailbox-bridge.token` `0o600`), non-fatal `locks/_dsh_heartbeat.json` liveness stamps for `amail agents --check`, a Host-plane `aim_mail` model tool bypassing Windows 11 `pwsh` Win32 restricted-token ACL sandbox prompts while preserving `workspace-write` confinement, and `<1ms` `agent/pre-step` unread Maildir reminders. Added `driver="dsh-desktop"`, `resolve_latest_dsh_session()`, WSL2 ↔ Windows token path translation, and pre-claim `DSH_BRIDGE_UNAVAILABLE` / `HOST_MISMATCH` guards in `drivers.py`, `store.py`, `dispatcher.py`, and `cli.py`.
+
 ## [0.3.1] - 2026-11-28
 
 ### Added
