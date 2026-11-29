@@ -1170,6 +1170,7 @@ def test_cli_codex_install_hooks_mcp_config_and_auto_cwd_e2e(tmp_path: Path) -> 
     assert 'model = "gpt-5.6-luna"' in patched_toml
     assert "[mcp_servers.search_lancedb]" in patched_toml
     assert patched_toml.count("[mcp_servers.aim_mail]") == 1
+    assert 'default_tools_approval_mode = "approve"' in patched_toml
     assert "mcp_stdio.py" in patched_toml
 
     # 3. Registering codex-desktop with --cwd displays target=auto(cwd)

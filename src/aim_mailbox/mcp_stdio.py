@@ -65,6 +65,13 @@ def _build_tool_definition(default_agent: str | None = None) -> dict[str, Any]:
             "required": ["subcommand"],
             "additionalProperties": False,
         },
+        "annotations": {
+            "title": "A-Mail Local Post Office",
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": False,
+        },
     }
 
 

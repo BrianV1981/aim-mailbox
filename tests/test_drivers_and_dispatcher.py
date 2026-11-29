@@ -2040,6 +2040,8 @@ def test_mcp_stdio_server_confinement_and_framing(tmp_path: Path) -> None:
     assert responses[0]["result"]["protocolVersion"] == "2025-03-26"
     tools = responses[1]["result"]["tools"]
     assert len(tools) == 1 and tools[0]["name"] == "aim_mail"
+    assert tools[0]["annotations"]["openWorldHint"] is False
+    assert tools[0]["annotations"]["destructiveHint"] is False
     assert responses[2]["result"]["isError"] is False
     reply_List = store.list_inbox("aim-mailbox", state="unread")
     assert len(reply_List) == 1 and "COMPLETED" in reply_List[0]["body"]

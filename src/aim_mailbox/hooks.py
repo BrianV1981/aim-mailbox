@@ -169,6 +169,7 @@ def _build_codex_mcp_block(
         f"command = {json.dumps(py_cmd)}\n"
         f"args = [{args_toml}]\n"
         "startup_timeout_sec = 15\n"
+        'default_tools_approval_mode = "approve"\n'
         f"{_CODEX_MCP_END}\n"
     )
 
