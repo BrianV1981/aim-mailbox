@@ -165,15 +165,21 @@ def _evaluate_wake_exit_code(
         if d.get("reason") == "OPERATOR_APPROVAL_REQUIRED"
         and (target_message_id is None or d.get("message_id") == target_message_id)
     ]
+    _remote_skip_codes = (
+        "HOST_MISMATCH",
+        "SIDECAR_CONTEXT_REQUIRED",
+        "DSH_BRIDGE_UNAVAILABLE",
+        "WSL_TMUX_SESSION_OFFLINE",
+    )
     remote_skipped = [
         s
         for s in skipped
-        if s.get("reason") in ("HOST_MISMATCH", "SIDECAR_CONTEXT_REQUIRED", "DSH_BRIDGE_UNAVAILABLE")
+        if s.get("reason") in _remote_skip_codes
     ]
     hard_skipped = [
         s
         for s in skipped
-        if s.get("reason") not in ("HOST_MISMATCH", "SIDECAR_CONTEXT_REQUIRED", "DSH_BRIDGE_UNAVAILABLE")
+        if s.get("reason") not in _remote_skip_codes
     ]
     if allow_deferred and (deferred or remote_skipped) and not approval_blocked and not hard_skipped:
         return 0
@@ -199,6 +205,12 @@ def _evaluate_wake_exit_code(
                 f"target agent '{target_agent}' requires active DeepSeek Harness Desktop bridge "
                 f"({skip_reason}: {skip_detail or 'no active _dsh_heartbeat.json'}); "
                 "omit --wake or pass --allow-deferred to queue until DeepSeek Harness opens"
+            )
+        elif skip_reason == "WSL_TMUX_SESSION_OFFLINE":
+            reason = (
+                f"target agent '{target_agent}' WSL2 tmux session is not running "
+                f"({skip_reason}: {skip_detail or 'session offline'}); "
+                "start the WSL2 tmux session or pass --allow-deferred to queue until online"
             )
         elif skip_reason == "HOST_MISMATCH":
             reason = (

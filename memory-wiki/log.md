@@ -1,5 +1,11 @@
 # Memory Log
 
+## [2026-11-28] ingest | Shipped `aim-mailbox` `v0.3.4` (`#25` — Windows-to-WSL2 `wsl.exe --exec tmux` Wake Bridge) & Merged `aim-skill-library#40`
+- Closed `BrianV1981/aim-mailbox#25` (tag & GitHub `Latest` Release `v0.3.4`, Project `#15` `Done`, `54/54` `pytest` across Linux + Windows):
+  - Added `_resolve_tmux_prefix()` and cached `_probe_wsl_tmux_available()` in `src/aim_mailbox/drivers.py` so Windows 11 endpoints (`dsh-desktop`, `agy-desktop-sidecar`, PowerShell CLI) wake running WSL2 `driver="tmux"` sessions directly via `wsl.exe --exec tmux` (`~108ms`, `0` daemons), translate Windows `<Drive>:\...` `mailbox_dir` paths to `/mnt/<drive>/...` inside `build_tmux_doorbell()`, and report live WSL2 `tmux` status in Windows `amail agents --check`.
+  - Enforced zero-idle-spawn pre-claim checks in `check_driver_host_affinity()`: empty queues spawn `0` `wsl.exe` processes, offline WSL2 `tmux` sessions skip pre-claim (`WSL_TMUX_SESSION_OFFLINE`, `attempts == 0`), and Windows hosts without WSL `tmux` fall back cleanly to `HOST_MISMATCH`.
+- Merged `BrianV1981/aim-skill-library#40` (`f3ddd99`, closing `#39`) shipping the `deepseek` (`dsh`) 13-skill vessel pack, enrolled `deepseek` (`driver="dsh-desktop"`) in the live 26-endpoint shared mailbox, and synced Windows 11 `C:\aim-mailbox` + Sidecar.
+
 ## [2026-11-28] ingest | Shipped `aim-mailbox` `v0.3.3` (`#24` — Public Redaction Gate, `reply --no-ack-required`, `dsh-desktop` Confinement & Release Hygiene)
 - Closed `BrianV1981/aim-mailbox#24` (tag & GitHub `Latest` Release `v0.3.3`, Project `#15` `Done`, `53/53` `pytest` across Linux + Windows):
   - **Public Repo Redaction Gate (`MAIL-012`):** Scrubbed all host-specific paths, personal email addresses, and private vertical names from `HANDOFF.md` and `memory-wiki/log.md`, upgraded `test_no_hardcoded_host_paths_in_repo` to scan all `git ls-files` tracked files, and added a dedicated CI redaction step in `.github/workflows/ci.yml`.

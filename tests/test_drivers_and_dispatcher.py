@@ -1670,3 +1670,133 @@ const timer = setInterval(async () => {{
             proc.wait(timeout=3.0)
 
 
+def test_windows_to_wsl2_tmux_bridge_delivers_online_skips_offline_and_falls_back_when_wsl_broken(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aim_mailbox.cli import _evaluate_wake_exit_code
+    from aim_mailbox.drivers import (
+        _WSL_TMUX_CACHE,
+        _to_wsl_mnt_path,
+        build_tmux_doorbell,
+        check_driver_host_affinity,
+        inspect_fleet_health,
+    )
+
+    # 1. Windows drive mailbox paths translate to /mnt/<drive>/... inside WSL2 tmux doorbells
+    assert _to_wsl_mnt_path(r"C:\Projects\shared-mailbox") == "/mnt/c/Projects/shared-mailbox"
+    assert _to_wsl_mnt_path("/opt/posix/mailbox") == "/opt/posix/mailbox"
+    sample_env = {"id": "20261129T050000000000Z_a1b2c3d4", "from": "deepseek", "reply_to": "deepseek"}
+    db_str = build_tmux_doorbell(
+        "aim-mailbox",
+        sample_env,
+        tmp_path / "mb",
+        mailbox_dir_override=_to_wsl_mnt_path(r"C:\Projects\shared-mailbox"),
+    )
+    assert '"/mnt/c/Projects/shared-mailbox"' in db_str
+    assert "C:\\Projects" not in db_str
+
+    # 2. Simulate Windows 11 host with working wsl.exe --exec tmux (aim-mailbox ONLINE, aim-office OFFLINE)
+    wsl_state = tmp_path / "wsl_tmux_buf.txt"
+    wsl_calls = tmp_path / "wsl_calls.jsonl"
+    fake_wsl = _make_fake_cli(
+        tmp_path,
+        "fake_wsl_tmux",
+        (
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            "argv = sys.argv[1:]\n"
+            f"Path({str(wsl_calls)!r}).open('a', encoding='utf-8').write(json.dumps(argv) + '\\n')\n"
+            "assert argv[:2] == ['--exec', 'tmux'], f'Unexpected wsl argv: {argv}'\n"
+            "t_args = argv[2:]\n"
+            "if t_args == ['-V']:\n"
+            "    print('tmux 3.4')\n"
+            "    sys.exit(0)\n"
+            "if t_args and t_args[0] == 'list-panes':\n"
+            "    print('aim-mailbox\\t1\\t1\\tagy.real')\n"
+            "    sys.exit(0)\n"
+            "if t_args[:2] == ['has-session', '-t']:\n"
+            "    sys.exit(0 if t_args[2] == '=aim-mailbox' else 1)\n"
+            "if t_args and t_args[0] == 'set-buffer':\n"
+            f"    Path({str(wsl_state)!r}).write_text(t_args[-1], encoding='utf-8')\n"
+            "    sys.exit(0)\n"
+            "if t_args and t_args[0] in ('paste-buffer', 'send-keys'):\n"
+            "    sys.exit(0)\n"
+            "if t_args and t_args[0] == 'capture-pane':\n"
+            f"    txt = Path({str(wsl_state)!r}).read_text(encoding='utf-8') if Path({str(wsl_state)!r}).is_file() else ''\n"
+            "    print(f'> {txt}\\nWorking...')\n"
+            "    sys.exit(0)\n"
+            "sys.exit(1)\n"
+        ),
+    )
+
+    fake_broken_wsl = _make_fake_cli(
+        tmp_path,
+        "fake_wsl_stub_no_distro",
+        "import sys\nsys.stderr.write('WSL has no installed distributions.\\n')\nsys.exit(1)\n",
+    )
+
+    store = MailboxStore(tmp_path / "mailbox")
+    store.register_agent("aim-mailbox", driver="tmux", tmux_session="aim-mailbox", cwd="/opt/wsl/aim-mailbox")
+    store.register_agent("aim-office", driver="tmux", tmux_session="aim-office", cwd="/opt/wsl/aim-office")
+    store.register_agent("idle-tmux", driver="tmux", tmux_session="idle-tmux", cwd="/opt/wsl/idle-tmux")
+
+    store.send_envelope(from_agent="deepseek", to_agent="aim-mailbox", body="win11 -> wsl2 wake", ack_required=False, operator_approved=True)
+    store.send_envelope(from_agent="deepseek", to_agent="aim-office", body="queued while offline", ack_required=False, operator_approved=True)
+
+    _WSL_TMUX_CACHE.clear()
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "name", "nt")
+            mp.setattr(shutil, "which", lambda name: str(fake_wsl) if name == "wsl" else None)
+
+            rep = inspect_fleet_health(store)
+            assert rep["agents"]["aim-mailbox"]["status"] == "ONLINE"
+            assert "aim-mailbox (agy.real)" in rep["agents"]["aim-mailbox"]["detail"]
+            assert rep["agents"]["aim-office"]["status"] == "OFFLINE"
+
+            for cycle in range(4):
+                s_win = pulse_mailbox(store)
+                assert s_win["failed"] == []
+                assert s_win["quarantined"] == []
+                if cycle == 0:
+                    assert [d["agent_id"] for d in s_win["dispatched"]] == ["aim-mailbox"]
+                    assert s_win["dispatched"][0]["result"]["status"] == "DELIVERED"
+                else:
+                    assert s_win["dispatched"] == []
+                skipped_reasons = {s["agent_id"]: s["reason"] for s in s_win["skipped"]}
+                assert skipped_reasons == {"aim-office": "WSL_TMUX_SESSION_OFFLINE"}
+
+        # Offline WSL2 tmux queue must remain untouched in unread/ with attempts == 0
+        office_unread = store.list_inbox("aim-office", state="unread")
+        assert len(office_unread) == 1 and office_unread[0]["attempts"] == 0
+        assert store.list_inbox("aim-office", state="dead") == []
+
+        # Empty-inbox tmux agent ('idle-tmux') must NEVER trigger a wsl.exe has-session subprocess
+        recorded_calls = [json.loads(ln) for ln in wsl_calls.read_text(encoding="utf-8").splitlines()]
+        assert not any("=idle-tmux" in call for call in recorded_calls)
+
+        # 3. Stub wsl.exe with no distro (like GitHub Actions windows-latest) falls back to HOST_MISMATCH
+        _WSL_TMUX_CACHE.clear()
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "name", "nt")
+            mp.setattr(shutil, "which", lambda name: str(fake_broken_wsl) if name == "wsl" else None)
+            aff_stub = check_driver_host_affinity(store.get_agent("aim-mailbox") or {}, store=store)
+            assert aff_stub is not None and aff_stub["reason"] == "HOST_MISMATCH"
+            assert inspect_fleet_health(store)["agents"]["aim-mailbox"]["status"] == "REMOTE_HOST"
+    finally:
+        _WSL_TMUX_CACHE.clear()
+
+    # 4. CLI fail-closed exit code on WSL_TMUX_SESSION_OFFLINE unless --allow-deferred is passed
+    offline_summary = {
+        "checked_agents": 1,
+        "dispatched": [],
+        "quarantined": [],
+        "deferred": [],
+        "failed": [],
+        "skipped": [{"agent_id": "aim-office", "reason": "WSL_TMUX_SESSION_OFFLINE", "detail": "not running"}],
+    }
+    assert _evaluate_wake_exit_code(offline_summary, "aim-office", allow_deferred=False) == 2
+    assert _evaluate_wake_exit_code(offline_summary, "aim-office", allow_deferred=True) == 0
+
+
+

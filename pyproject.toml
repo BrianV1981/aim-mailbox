@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aim-mailbox"
-version = "0.3.3"
+version = "0.3.4"
 description = "A-Mail (amail / aim-mail): Zero-daemon, zero-LLM local Maildir post office and cross-OS wake dispatcher for AI coding agents"
 readme = "README.md"
 license = {text = "MIT"}

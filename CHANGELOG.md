@@ -2,6 +2,11 @@
 
 All notable changes to `aim-mailbox` are documented in this file.
 
+## [0.3.4] - 2026-11-28
+
+### Added
+- **Windows-to-WSL2 `wsl.exe --exec tmux` Wake & Fleet-Health Bridge (`#25`):** Added `_resolve_tmux_prefix()` and cached `_probe_wsl_tmux_available()` in `src/aim_mailbox/drivers.py` so native Windows 11 callers (`dsh-desktop`, `agy-desktop-sidecar`, PowerShell CLI) can wake running WSL2 `driver="tmux"` sessions directly via `wsl.exe --exec tmux` (`0` daemons), translate Windows `<Drive>:\...` `mailbox_dir` paths to `/mnt/<drive>/...` inside `build_tmux_doorbell()`, report live WSL2 `tmux` session presence in Windows `amail agents --check`, skip empty-inbox `tmux` targets with `0` `wsl.exe` spawns, and skip offline WSL2 `tmux` sessions pre-claim (`WSL_TMUX_SESSION_OFFLINE`, `attempts == 0`) while falling back to `HOST_MISMATCH` on Windows hosts without WSL `tmux`.
+
 ## [0.3.3] - 2026-11-28
 
 ### Fixed & Hardened

@@ -1,8 +1,8 @@
 # aim-mailbox — Engineering Handoff
 
-> **Updated:** 2026-11-28T22:50:00-05:00
+> **Updated:** 2026-11-28T23:55:00-05:00
 > **Updated by:** `aim-mailbox` (`agy` / Gemini 4 Carbon, session `86613dbc-7c57-4e7d-a7c0-ea647c42f180`)
-> **Priority Mission:** Maintain steady-state A-Mail `v0.3.3` (`amail` / `aim-mail`) cross-OS 25-endpoint fleet post office (`10` drivers including `dsh-desktop` + Antigravity Desktop Sidecar), optionally inspect/prune `aim-social-studio` `dead=2!` envelopes or roll out `<2ms` turn-boundary hooks (`install-hooks`) / retention `gc` as Operator-directed, and ship `#16` (`events.jsonl` write-only feed) **only when** unheld after `aim-office` `#23`–`#30`.
+> **Priority Mission:** Maintain steady-state A-Mail `v0.3.4` (`amail` / `aim-mail`) bidirectional Windows 11 ↔ WSL2 26-endpoint fleet post office (`10` drivers including `dsh-desktop`, Antigravity Desktop Sidecar, and `wsl.exe --exec tmux` bridging), optionally inspect/prune `aim-social-studio` `dead=2!` envelopes or roll out `<2ms` turn-boundary hooks (`install-hooks`) / retention `gc` as Operator-directed, and ship `#16` (`events.jsonl` write-only feed) **only when** unheld after `aim-office` `#23`–`#30`.
 > **Operator:** Brian Vasquez (`@BrianV1981`)
 
 ---
@@ -26,7 +26,8 @@
 | `aim-mailbox#19` (`v0.3.0`), `aim-skill-library#35` (`PR #36`) & `aim-ecosystem` Sync (Epic `aim-joshua#181`) | Shipped first-class `amail` entrypoint/shims (`bin/amail{.cmd,.ps1}`, `~/.local/bin/amail`), `AGENTS.md` `§8c`, `describe` A-Mail metadata, and canonical `skills/aim-mail/SKILL.md` (`8f78f91`, tag `v0.3.0`, `41/41` pytest, CI green); promoted `aim-mail` & deprecated `aim-communicate` / retired `tmux_send.sh` across `aim-skill-library` (`043d462`, `16/16` unittest, CI green) + WSL2/Win11 skill roots (preserving local WIP); refreshed `aim-ecosystem/README.md` (`469c290`) | ✅ RESOLVED (`8f78f91` / `043d462` / `469c290`) |
 | `aim-mailbox#20`, `#21`, `#22` (`v0.3.1`) & 2026 Landscape Audit | Audited OSS/commercial agent mailers (`Paperclip`, `Orchestrator.inc`, `mcp_agent_mail_rust`, `hcom`, `Agent Relay`, `Gas Town`, `A2A`, `AgentMail.to`), shelved 3 scope-creep candidates, shipped mechanical `--dnd` / `--no-dnd` + `--dnd-ttl` auto-expiry (`#20` @ `a71dc9b`) and live `amail agents --check [--json]` + `_sidecar_heartbeat.json` (`#21` @ `41a6b3b`, tag `v0.3.1`), updated `README.md` + `memory-wiki/` two-layer comparison matrix (`#22` @ `ef0fda2`, `47/47` pytest, Win+Linux CI + `gitleaks` green) | ✅ RESOLVED (`ef0fda2`, tag `v0.3.1`) |
 | `aim-mailbox#23` (`v0.3.2`) | Bundled DeepSeek Harness Desktop (`dsh`) Cordis plugin (`src/aim_mailbox/dsh_plugin.py`), `amail install-hooks --harness dsh`, `driver="dsh-desktop"`, Host-plane `aim_mail` tool bypassing Windows `pwsh` ACL sandbox prompts, `_dsh_heartbeat.json`, `51/51` pytest, live Win11 `dsh-hmr` hot-load & `26.98s` E2E wake+reply round-trip (`25` endpoints) | ✅ RESOLVED (`7081f93`, tag `v0.3.2`) |
-| `aim-mailbox#24` (`v0.3.3`) | Public repo redaction gate across all tracked files (`MAIL-012`), `amail reply --no-ack-required` (`BooleanOptionalAction`) + `<50ms` `agents --check` docs + `SKILL.md` sync + `v0.3.3 --latest` GitHub Release + `archive-fix/*` branch cleanup (`MAIL-013`), and `dsh-desktop` loopback/token/agentId confinement (`53/53` pytest) | ✅ RESOLVED (tag `v0.3.3`) |
+| `aim-mailbox#24` (`v0.3.3`) | Public repo redaction gate across all tracked files (`MAIL-012`), `amail reply --no-ack-required` (`BooleanOptionalAction`) + `<50ms` `agents --check` docs + `SKILL.md` sync + `v0.3.3 --latest` GitHub Release + `archive-fix/*` branch cleanup (`MAIL-013`), and `dsh-desktop` loopback/token/agentId confinement (`53/53` pytest) | ✅ RESOLVED (`9ab23ba`, tag `v0.3.3`) |
+| `aim-mailbox#25` (`v0.3.4`) & `aim-skill-library#40` | Bidirectional Windows 11 → WSL2 `wsl.exe --exec tmux` wake & `agents --check` bridge (`_resolve_tmux_prefix()`, `/mnt/<drive>/...` doorbell paths, zero-idle-spawn `WSL_TMUX_SESSION_OFFLINE` pre-claim guard, `54/54` pytest), merged `aim-skill-library#40` (`f3ddd99` DeepSeek vessel pack), enrolled `deepseek` (`26` endpoints) | ✅ RESOLVED (tag `v0.3.4`) |
 
 *(Keep this table consolidated. See `memory-wiki/log.md` and closed GitHub issues for full history — do not re-audit.)*
 
@@ -34,11 +35,11 @@
 
 ## 1. PROJECT IDENTITY
 
-**A-Mail** (`aim-mailbox`, CLI `amail` / `aim-mail`, `v0.3.3`, MIT) is a pure-Python 3.10+ stdlib (`0` runtime pip dependencies, `0` daemons, `15` CLI subcommands, canonical skill `skills/aim-mail/SKILL.md`) local JSON Maildir post office, priority wake dispatcher, mechanical DND guard, live fleet health checker, and turn-hook installer across Linux, WSL2, macOS, and Windows 11 (`agy-desktop-sidecar`, `dsh-desktop`, `agy-cli`, `opencode-http`, `grok-cli`, `codex-cli`, `vscode-chat`, `tmux`, `command`, `none`).
+**A-Mail** (`aim-mailbox`, CLI `amail` / `aim-mail`, `v0.3.4`, MIT) is a pure-Python 3.10+ stdlib (`0` runtime pip dependencies, `0` daemons, `15` CLI subcommands, canonical skill `skills/aim-mail/SKILL.md`) local JSON Maildir post office, priority wake dispatcher, mechanical DND guard, live fleet health checker, and turn-hook installer across Linux, WSL2, macOS, and Windows 11 (`agy-desktop-sidecar`, `dsh-desktop`, `agy-cli`, `opencode-http`, `grok-cli`, `codex-cli`, `vscode-chat`, `tmux`, `command`, `none`).
 
-- **Repo & Project Board:** `~/aim-mailbox` (`BrianV1981/aim-mailbox`, GitHub Project `#15`: `23 Done`, `1 Todo [ON HOLD]`), `main` (`tag: v0.3.3`), Windows clone synced at `/mnt/c/aim-mailbox` (`C:\aim-mailbox`), user-bin symlinks at `~/.local/bin/{amail,aim-mail}`
-- **Test Baseline:** `python3 -m pytest tests/ -v -W error::DeprecationWarning` (`53 passed` on Linux & Windows; `ubuntu-latest` + `windows-latest` CI + `gitleaks` green)
-- **Live Shared Mailbox (`AIM_MAILBOX_DIR`):** `/mnt/c/Users/<WindowsUser>/.aim/mailbox` (`%USERPROFILE%\.aim\mailbox`, also symlinked at `~/.aim/mailbox` and exported in `tmux` global env) with **25 registered project-scoped endpoints** (`20` WSL2 `driver=tmux`, `4` Win11 `driver=agy-desktop-sidecar` `target=auto(cwd)`, and `1` Win11 `driver=dsh-desktop` `target=auto(cwd)`), live Windows Sidecar (`locks/_sidecar_heartbeat.json`), and live DeepSeek Harness Cordis bridge (`locks/_dsh_heartbeat.json`)
+- **Repo & Project Board:** `~/aim-mailbox` (`BrianV1981/aim-mailbox`, GitHub Project `#15`: `24 Done`, `1 Todo [ON HOLD]`), `main` (`tag: v0.3.4`), Windows clone synced at `/mnt/c/aim-mailbox` (`C:\aim-mailbox`), user-bin symlinks at `~/.local/bin/{amail,aim-mail}`
+- **Test Baseline:** `python3 -m pytest tests/ -v -W error::DeprecationWarning` (`54 passed` on Linux & Windows; `ubuntu-latest` + `windows-latest` CI + `gitleaks` green)
+- **Live Shared Mailbox (`AIM_MAILBOX_DIR`):** `/mnt/c/Users/<WindowsUser>/.aim/mailbox` (`%USERPROFILE%\.aim\mailbox`, also symlinked at `~/.aim/mailbox` and exported in `tmux` global env) with **26 registered project-scoped endpoints** (`20` WSL2 `driver=tmux`, `4` Win11 `driver=agy-desktop-sidecar` `target=auto(cwd)`, and `2` Win11 `driver=dsh-desktop` `target=auto(cwd)` including `deepseek`), live Windows Sidecar (`locks/_sidecar_heartbeat.json`), and live DeepSeek Harness Cordis bridge (`locks/_dsh_heartbeat.json`)
 
 ### Your Knowledge Base
 - `memory-wiki/index.md` — Project wiki index
@@ -120,9 +121,9 @@ All `v0.1.0`–`v0.3.3` engineering issues (`#1`–`#15`, `#17`–`#24`) and 25-
 - `src/aim_mailbox/hooks.py` & `_fast_check.py` — Cross-harness `install-hooks` (`agy`, `codex`, `grok`, `dsh`, `opencode`, `generic`) & `<10ms` empty check
 - `src/aim_mailbox/cli.py` & `bin/{amail,aim-mail}` — 15-verb CLI, `reply --no-ack-required`, `agents --check`, `_evaluate_wake_exit_code()`, & `<2ms` bash check fast-path
 - `skills/aim-mail/SKILL.md` — Canonical A-Mail agent skill (synced with `aim-skill-library` & `~/.dsh/skills/aim-mail`)
-- `tests/` — 53 unit + E2E pytest tests (`test_store.py`, `test_drivers_and_dispatcher.py`, `test_cli_e2e.py`)
-- `/mnt/c/aim-mailbox` — Synced Windows 11 clone (`v0.3.3`) used by `C:\Python314\python.exe` Sidecar & DSH `aim_mail` tool
-- `/mnt/c/Users/<WindowsUser>/.aim/mailbox` (`~/.aim/mailbox` symlink) — Shared Windows 11 + WSL2 live Maildir (`25` endpoints in `agents.json`)
+- `tests/` — 54 unit + E2E pytest tests (`test_store.py`, `test_drivers_and_dispatcher.py`, `test_cli_e2e.py`)
+- `/mnt/c/aim-mailbox` — Synced Windows 11 clone (`v0.3.4`) used by `C:\Python314\python.exe` Sidecar & DSH `aim_mail` tool
+- `/mnt/c/Users/<WindowsUser>/.aim/mailbox` (`~/.aim/mailbox` symlink) — Shared Windows 11 + WSL2 live Maildir (`26` endpoints in `agents.json`)
 
 ---
 
@@ -130,7 +131,7 @@ All `v0.1.0`–`v0.3.3` engineering issues (`#1`–`#15`, `#17`–`#24`) and 25-
 
 | Phase | Target | Gate |
 |---|---|---|
-| Live Fleet (`v0.3.3`, Active) | 25 cross-OS endpoints (`20` WSL2 `tmux` + `4` Win11 Sidecar `auto(cwd)` + `1` Win11 `dsh-desktop` `auto(cwd)`), `amail` CLI + `--dnd` + `agents --check` | ✅ Live (`53/53` pytest, dual-OS CI + `gitleaks` green, GitHub Release `v0.3.3` `Latest`) |
+| Live Fleet (`v0.3.4`, Active) | 26 cross-OS endpoints (`20` WSL2 `tmux` + `4` Win11 Sidecar `auto(cwd)` + `2` Win11 `dsh-desktop` `auto(cwd)`), bidirectional Win11 ↔ WSL2 wakes (`wsl.exe --exec tmux` + Sidecar + DSH) | ✅ Live (`54/54` pytest, dual-OS CI + `gitleaks` green, GitHub Release `v0.3.4` `Latest`) |
 | Optional WSL2 Wake/Hook & Hygiene | Operator-directed `aim-social-studio` `dead=2!` cleanup, batch `--dnd`, `install-hooks`, or WSL2 `cron` `pulse`/`gc` | Zero idle RAM, `<2ms` empty-inbox hook latency |
 | Deferred (`On Hold`) | `#16` (`events.jsonl` bounded write-only feed, `<= 15` CLI verbs, no daemon/`tail`) | Blocked until `aim-office` `#23`–`#30` are ready |
 

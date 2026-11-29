@@ -80,24 +80,37 @@ def build_tmux_doorbell(
     agent_id: str,
     envelope_or_envelopes: dict[str, Any] | list[dict[str, Any]],
     mailbox_dir: Path,
+    *,
+    mailbox_dir_override: str | None = None,
 ) -> str:
     safe_agent = validate_agent_id(agent_id)
     envelopes = envelope_or_envelopes if isinstance(envelope_or_envelopes, list) else [envelope_or_envelopes]
     safe_ids = [validate_message_id(str(e["id"]), allow_json_ext=False) for e in envelopes]
     senders = sorted({validate_agent_id(str(e.get("from") or "peer")) for e in envelopes})
     urgent_tag = " [URGENT]" if any(str(e.get("priority") or "normal").lower() == "urgent" for e in envelopes) else ""
+    mb_str = mailbox_dir_override if mailbox_dir_override is not None else str(mailbox_dir)
     if len(envelopes) == 1:
         msg_id = safe_ids[0]
         sender = senders[0]
         reply_to = validate_agent_id(str(envelopes[0].get("reply_to") or sender))
         return (
             f"[AIM-MAIL{urgent_tag} from:{sender} reply_to:{reply_to} id:{msg_id}] "
-            f"Pending mail waiting — run: aim-mail --mailbox-dir \"{mailbox_dir}\" read {safe_agent} {msg_id}"
+            f"Pending mail waiting — run: aim-mail --mailbox-dir \"{mb_str}\" read {safe_agent} {msg_id}"
         )
     return (
         f"[AIM-MAIL{urgent_tag} ({len(envelopes)} msgs) from:{','.join(senders)} ids:{','.join(safe_ids)}] "
-        f"Pending mail waiting — run: aim-mail --mailbox-dir \"{mailbox_dir}\" inbox {safe_agent} --state active"
+        f"Pending mail waiting — run: aim-mail --mailbox-dir \"{mb_str}\" inbox {safe_agent} --state active"
     )
+
+
+def _to_wsl_mnt_path(raw_path: str) -> str:
+    """Convert a Windows `<Drive>:\\...` path to POSIX `/mnt/<drive>/...` without instantiating `pathlib.Path`."""
+    text = (raw_path or "").strip()
+    m_win = re.match(r"^([A-Za-z]):[\\/](.*)$", text)
+    if not m_win:
+        return text
+    rest = m_win.group(2).replace("\\", "/").rstrip("/")
+    return f"/mnt/{m_win.group(1).lower()}/{rest}" if rest else f"/mnt/{m_win.group(1).lower()}"
 
 
 def _normalize_workspace_key(raw: str) -> str:
@@ -223,6 +236,47 @@ def _validate_dsh_heartbeat_confinement(dsh_hb: dict[str, Any] | None) -> tuple[
     return True, ""
 
 
+_WSL_TMUX_CACHE: dict[str, bool] = {}
+
+
+def _probe_wsl_tmux_available(wsl_bin: str) -> bool:
+    """Return True if `wsl_bin --exec tmux -V` succeeds (cached per `wsl_bin` path to avoid repeat probes)."""
+    cached = _WSL_TMUX_CACHE.get(wsl_bin)
+    if cached is not None:
+        return cached
+    try:
+        res = _run_capture([wsl_bin, "--exec", "tmux", "-V"], timeout=3.0)
+        ok = res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    _WSL_TMUX_CACHE[wsl_bin] = ok
+    return ok
+
+
+def _resolve_tmux_prefix(
+    explicit_bin: str = "",
+    *,
+    host_os: str | None = None,
+) -> tuple[list[str] | None, bool]:
+    """Resolve `(argv_prefix, via_wsl)` for `tmux`, bridging via `wsl.exe --exec tmux` on Windows when available."""
+    eff_os = host_os or os.name
+    clean_bin = (explicit_bin or "").strip()
+    if clean_bin:
+        if eff_os == "nt" and _is_pure_posix_path(clean_bin) and not os.path.isfile(clean_bin):
+            return None, False
+        return [clean_bin], False
+
+    native_tmux = shutil.which("tmux")
+    if native_tmux:
+        return [native_tmux], False
+
+    if eff_os == "nt":
+        wsl_bin = shutil.which("wsl")
+        if wsl_bin and _probe_wsl_tmux_available(wsl_bin):
+            return [wsl_bin, "--exec", "tmux"], True
+    return None, False
+
+
 def check_driver_host_affinity(
     agent_cfg: dict[str, Any],
     *,
@@ -328,17 +382,36 @@ def check_driver_host_affinity(
 
     if eff_os == "nt":
         if driver == "tmux":
-            if explicit_bin:
-                if _is_pure_posix_path(explicit_bin) and not has_local_explicit_bin:
-                    return {
-                        "reason": "HOST_MISMATCH",
-                        "detail": f"POSIX tmux binary {explicit_bin!r} is inaccessible on Windows host",
-                    }
-            elif shutil.which("tmux") is None:
+            tmux_prefix, via_wsl = _resolve_tmux_prefix(explicit_bin, host_os=eff_os)
+            if tmux_prefix is None:
+                detail = (
+                    f"POSIX tmux binary {explicit_bin!r} is inaccessible on Windows host"
+                    if explicit_bin
+                    else "POSIX 'tmux' driver requires tmux or WSL2 tmux (unavailable on Windows host)"
+                )
                 return {
                     "reason": "HOST_MISMATCH",
-                    "detail": "POSIX 'tmux' driver requires tmux binary (unavailable on Windows host)",
+                    "detail": detail,
                 }
+            if via_wsl and store is not None:
+                aid_raw = str(agent_cfg.get("agent_id") or "").strip()
+                if aid_raw:
+                    q_counts = store.count_box_states(aid_raw)
+                    if q_counts["unread"] == 0 and q_counts["claimed"] == 0:
+                        return None
+                raw_sess = str(agent_cfg.get("tmux_session") or aid_raw).strip().lstrip("=")
+                clean_sess = raw_sess.split(":", 1)[0]
+                if clean_sess:
+                    try:
+                        chk_sess = _run_capture([*tmux_prefix, "has-session", "-t", f"={clean_sess}"], timeout=5.0)
+                        sess_live = chk_sess.returncode == 0
+                    except (OSError, subprocess.SubprocessError):
+                        sess_live = False
+                    if not sess_live:
+                        return {
+                            "reason": "WSL_TMUX_SESSION_OFFLINE",
+                            "detail": f"WSL2 tmux session '{clean_sess}' is not running",
+                        }
             return None
 
         if driver in ("agy-cli", "grok-cli", "codex-cli", "vscode-chat"):
@@ -1180,19 +1253,22 @@ def _dispatch_wake_inner(
         }
 
     if driver == "tmux":
-        tmux_bin = agent_cfg.get("binary") or shutil.which("tmux") or "tmux"
+        explicit_tmux = str(agent_cfg.get("binary") or "").strip()
+        resolved_prefix, via_wsl = _resolve_tmux_prefix(explicit_tmux)
+        tmux_prefix = resolved_prefix or [explicit_tmux or "tmux"]
         target_session = str(agent_cfg.get("tmux_session") or agent_id).strip()
         clean_target = target_session.lstrip("=")
         session_target = f"={clean_target.split(':', 1)[0]}"
         pane_target = f"={clean_target}" if ":" in clean_target else f"={clean_target}:"
-        doorbell = build_tmux_doorbell(agent_id, envelopes, mailbox_dir)
+        mb_override = _to_wsl_mnt_path(str(mailbox_dir)) if via_wsl else None
+        doorbell = build_tmux_doorbell(agent_id, envelopes, mailbox_dir, mailbox_dir_override=mb_override)
         msg_ids = [validate_message_id(str(e["id"]), allow_json_ext=False) for e in envelopes]
         buf_name = f"aim_mail_{msg_ids[0][-12:]}"
         plan = [
-            [str(tmux_bin), "has-session", "-t", session_target],
-            [str(tmux_bin), "set-buffer", "-b", buf_name, "--", doorbell],
-            [str(tmux_bin), "paste-buffer", "-b", buf_name, "-d", "-p", "-t", pane_target],
-            [str(tmux_bin), "send-keys", "-t", pane_target, "Enter"],
+            [*tmux_prefix, "has-session", "-t", session_target],
+            [*tmux_prefix, "set-buffer", "-b", buf_name, "--", doorbell],
+            [*tmux_prefix, "paste-buffer", "-b", buf_name, "-d", "-p", "-t", pane_target],
+            [*tmux_prefix, "send-keys", "-t", pane_target, "Enter"],
         ]
         if dry_run:
             return {"status": "DRY_RUN", "driver": driver, "command": plan[-1], "doorbell": doorbell, "delivered_at": utc_iso()}
@@ -1214,7 +1290,7 @@ def _dispatch_wake_inner(
         sub = _run_capture(plan[3], timeout=10)
         time.sleep(0.4)
         cap = _run_capture(
-            [str(tmux_bin), "capture-pane", "-t", pane_target, "-p", "-J", "-S", "-120"],
+            [*tmux_prefix, "capture-pane", "-t", pane_target, "-p", "-J", "-S", "-120"],
             timeout=10,
         )
         cap_out = cap.stdout or ""
@@ -1415,11 +1491,12 @@ def uninstall_agy_sidecar(
 _SHELL_PANE_CMDS = frozenset({"bash", "zsh", "sh", "dash", "fish", "ksh", "csh", "tcsh", "pwsh", "powershell", "cmd.exe"})
 
 
-def _probe_live_tmux_sessions(tmux_bin: str) -> dict[str, str]:
-    """Query all live `tmux` sessions and preferred foreground commands in a single `<10ms` subprocess call."""
+def _probe_live_tmux_sessions(tmux_prefix: str | list[str]) -> dict[str, str]:
+    """Query all live `tmux` sessions and preferred foreground commands in a single subprocess call."""
+    cmd_prefix = [tmux_prefix] if isinstance(tmux_prefix, str) else list(tmux_prefix)
     try:
         res = _run_capture(
-            [tmux_bin, "list-panes", "-a", "-F", "#{session_name}\t#{window_active}\t#{pane_active}\t#{pane_current_command}"],
+            [*cmd_prefix, "list-panes", "-a", "-F", "#{session_name}\t#{window_active}\t#{pane_active}\t#{pane_current_command}"],
             timeout=3.0,
         )
     except (OSError, subprocess.SubprocessError):
@@ -1484,9 +1561,9 @@ def inspect_fleet_health(
         for c in agents.values()
     )
     if needs_default_tmux:
-        default_tmux = shutil.which("tmux")
-        if default_tmux:
-            tmux_sessions = _probe_live_tmux_sessions(default_tmux)
+        default_tmux_prefix, _ = _resolve_tmux_prefix()
+        if default_tmux_prefix:
+            tmux_sessions = _probe_live_tmux_sessions(default_tmux_prefix)
 
     default_bins = {
         "agy-cli": "agy",
