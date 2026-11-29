@@ -940,7 +940,7 @@ def test_cli_agents_check_human_and_json_e2e(tmp_path: Path) -> None:
     cmd_ok = json.dumps([sys.executable, "-c", "print('ok')"])
     assert _run_cli("register", "cmd-worker", "--driver", "command", "--command-json", cmd_ok, "--dnd", "--mailbox-dir", mb).returncode == 0
     assert _run_cli("register", "passive-worker", "--driver", "none", "--mailbox-dir", mb).returncode == 0
-    assert _run_cli("register", "missing-cmd", "--driver", "command", "--command-json", json.dumps(["/nonexistent_bin_xyz"]), "--mailbox-dir", mb).returncode == 0
+    assert _run_cli("register", "missing-cmd", "--driver", "command", "--command-json", json.dumps(["nonexistent_bin_xyz_aim_test"]), "--mailbox-dir", mb).returncode == 0
 
     # Seed one unread and one quarantined over-hop message
     assert _run_cli("send", "--mailbox-dir", mb, "--from", "lead", "--to", "cmd-worker", "--body", "hi").returncode == 0

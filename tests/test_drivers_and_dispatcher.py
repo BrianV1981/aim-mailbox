@@ -1172,13 +1172,16 @@ def test_inspect_fleet_health_across_tmux_sidecar_dnd_and_cross_os(
     store.quarantine_message("aim-down", q1["id"], reason="MAX_ATTEMPTS")
     assert u1["id"]
 
-    # watch_mailbox inside Windows Sidecar env writes _sidecar_heartbeat.json with host_os="nt"
-    with monkeypatch.context() as mp:
-        mp.setenv("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:59999")
-        # Before Windows heartbeat exists, a POSIX ANTIGRAVITY_LS_ADDRESS must NOT mark Windows C:\ target ONLINE
+    # Before Windows heartbeat exists, a POSIX ANTIGRAVITY_LS_ADDRESS must NOT mark Windows C:\ target ONLINE
+    with monkeypatch.context() as mp_posix:
+        mp_posix.setattr(os, "name", "posix")
+        mp_posix.setenv("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:59999")
         rep_pre = inspect_fleet_health(store)
         assert rep_pre["agents"]["win-desk"]["status"] == "OFFLINE"
 
+    # watch_mailbox inside Windows Sidecar env writes _sidecar_heartbeat.json with host_os="nt"
+    with monkeypatch.context() as mp:
+        mp.setenv("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:59999")
         mp.setattr(os, "name", "nt")
         assert watch_mailbox(store, agent_id="passive-box", interval=1.5, max_cycles=1) == 0
 
