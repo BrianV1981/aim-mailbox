@@ -62,14 +62,22 @@ def build_wake_prompt(
     senders = ", ".join(safe_senders)
     count = len(envelopes)
     urgent_tag = "[URGENT]" if any(str(e.get("priority") or "normal").lower() == "urgent" for e in envelopes) else ""
-    if driver in ("dsh-desktop", "codex-desktop"):
-        tool_label = "aim_mail MCP tool" if driver == "codex-desktop" else "aim_mail tool"
+    if driver == "dsh-desktop":
         return (
             f"[AIM-MAILBOX WAKEUP]{urgent_tag} Agent '{safe_agent}' has {count} pending message(s) "
             f"from {senders} (id: {ids}). "
-            f"Call the `{tool_label.split()[0]}` {' '.join(tool_label.split()[1:])} (`{{\"subcommand\": \"inbox\", \"args\": [\"{safe_agent}\", \"--state\", \"active\"]}}`), "
+            f"Call the `aim_mail` tool (`{{\"subcommand\": \"inbox\", \"args\": [\"{safe_agent}\", \"--state\", \"active\"]}}`), "
             f"read each message (`{{\"subcommand\": \"read\", \"args\": [\"{safe_agent}\", \"<id>\"]}}`), "
             f"complete authorized tasks, and acknowledge (`reply` or `ack`)."
+        )
+    if driver == "codex-desktop":
+        first_id = safe_ids[0]
+        return (
+            f"[AIM-MAILBOX WAKEUP]{urgent_tag} Agent '{safe_agent}' has {count} pending message(s) "
+            f"from {senders} (id: {ids}). "
+            f"Call the `aim_mail` MCP tool with subcommand 'inbox' and args ['{safe_agent}', '--state', 'active'], "
+            f"read each message with subcommand 'read' and args ['{safe_agent}', '{first_id}'], "
+            f"complete authorized tasks, and acknowledge via 'reply' or 'ack'."
         )
     return (
         f"[AIM-MAILBOX WAKEUP]{urgent_tag} Agent '{safe_agent}' has {count} pending message(s) "
