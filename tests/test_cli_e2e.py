@@ -933,3 +933,36 @@ def test_cli_dnd_wake_fail_closed_allow_deferred_and_unmute_e2e(tmp_path: Path) 
     r_pulse = _run_cli("pulse", "--agent", "prod-vertical", "--mailbox-dir", mb)
     assert r_pulse.returncode == 0
     assert ran_flag.is_file()
+
+
+def test_cli_agents_check_human_and_json_e2e(tmp_path: Path) -> None:
+    mb = str(tmp_path / "mb")
+    cmd_ok = json.dumps([sys.executable, "-c", "print('ok')"])
+    assert _run_cli("register", "cmd-worker", "--driver", "command", "--command-json", cmd_ok, "--dnd", "--mailbox-dir", mb).returncode == 0
+    assert _run_cli("register", "passive-worker", "--driver", "none", "--mailbox-dir", mb).returncode == 0
+    assert _run_cli("register", "missing-cmd", "--driver", "command", "--command-json", json.dumps(["/nonexistent_bin_xyz"]), "--mailbox-dir", mb).returncode == 0
+
+    # Seed one unread and one quarantined over-hop message
+    assert _run_cli("send", "--mailbox-dir", mb, "--from", "lead", "--to", "cmd-worker", "--body", "hi").returncode == 0
+    assert _run_cli("send", "--mailbox-dir", mb, "--from", "lead", "--to", "passive-worker", "--body", "loop", "--hop-count", "3", "--max-hops", "1").returncode == 0
+    # Quarantine over-hop on active driver
+    assert _run_cli("send", "--mailbox-dir", mb, "--from", "lead", "--to", "missing-cmd", "--body", "loop2", "--hop-count", "3", "--max-hops", "1").returncode == 0
+    _run_cli("pulse", "--agent", "missing-cmd", "--mailbox-dir", mb)
+
+    r_human = _run_cli("agents", "--check", "--mailbox-dir", mb)
+    assert r_human.returncode == 0
+    assert "[READY][DND]" in r_human.stdout
+    assert "[PASSIVE]" in r_human.stdout
+    assert "[OFFLINE]" in r_human.stdout
+    assert "dead=1!" in r_human.stdout
+    assert "[CHECK] total=3" in r_human.stdout
+
+    r_json = _run_cli("agents", "--check", "--json", "--mailbox-dir", mb)
+    assert r_json.returncode == 0
+    payload = json.loads(r_json.stdout)
+    assert payload["summary"]["total"] == 3
+    assert payload["summary"]["ready"] == 1
+    assert payload["summary"]["passive"] == 1
+    assert payload["summary"]["offline"] == 1
+    assert payload["summary"]["dnd"] == 1
+    assert payload["summary"]["dead"] == 1

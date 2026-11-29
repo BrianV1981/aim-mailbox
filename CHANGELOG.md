@@ -2,6 +2,12 @@
 
 All notable changes to `aim-mailbox` are documented in this file.
 
+## [0.3.1] - 2026-11-28
+
+### Added
+- **Mechanical `--dnd` / `--no-dnd` Wake Guard & Auto-Expiring `--dnd-ttl` (`#20`):** Added `dnd`, `dnd_until` (`--dnd-ttl <seconds>`), and `dnd_reason` (`--dnd-reason`) support on `amail register` (`MailboxStore.register_agent()`) plus `is_agent_dnd()`. `pulse_mailbox()` skips active DND targets pre-claim (`DND_ACTIVE`, keeping `unread/` `attempts == 0` until cleared or expired), `send --wake` / `reply --wake` fail closed (`rc=2`) unless `--allow-deferred` is passed (while scoping `OPERATOR_APPROVAL_REQUIRED` checks to the sent `message_id`), and `amail agents` displays `[DND]`.
+- **Live Fleet Health & Queue Diagnostics (`amail agents --check`, `#21`):** Added `inspect_fleet_health()` and `amail agents --check [--json]` (`0` new CLI subcommands) combining single-shot POSIX `tmux` session/foreground-command probing, non-fatal `watch_mailbox()` / Antigravity Desktop Sidecar heartbeats (`locks/_sidecar_heartbeat.json` for `<1ms` cross-OS WSL2 ↔ Windows 11 liveness checks), TCP OpenCode checks, CLI binary readiness, DND badges, and `os.scandir` `unread`/`claimed`/`done`/`dead` counts.
+
 ## [0.3.0] - 2026-11-26
 
 ### Added

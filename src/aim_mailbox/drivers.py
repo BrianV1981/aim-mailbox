@@ -19,7 +19,10 @@ from typing import Any, Callable
 
 from .store import (
     MailboxError,
+    MailboxStore,
+    is_agent_dnd,
     utc_iso,
+    utc_now,
     validate_agent_id,
     validate_http_url,
     validate_message_id,
@@ -1094,4 +1097,234 @@ def uninstall_agy_sidecar(
         "sidecar_id": clean_sidecar_id,
         "removed_config": removed_config,
         "removed_dir": removed_dir,
+    }
+
+
+_SHELL_PANE_CMDS = frozenset({"bash", "zsh", "sh", "dash", "fish", "ksh", "csh", "tcsh", "pwsh", "powershell", "cmd.exe"})
+
+
+def _probe_live_tmux_sessions(tmux_bin: str) -> dict[str, str]:
+    """Query all live `tmux` sessions and preferred foreground commands in a single `<10ms` subprocess call."""
+    try:
+        res = _run_capture(
+            [tmux_bin, "list-panes", "-a", "-F", "#{session_name}\t#{window_active}\t#{pane_active}\t#{pane_current_command}"],
+            timeout=3.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if res.returncode != 0 or not res.stdout:
+        return {}
+
+    sessions: dict[str, str] = {}
+    for raw_line in res.stdout.splitlines():
+        parts = raw_line.split("\t")
+        if not parts or not parts[0].strip():
+            continue
+        sess = parts[0].strip()
+        win_act = parts[1].strip() == "1" if len(parts) > 1 else False
+        pane_act = parts[2].strip() == "1" if len(parts) > 2 else False
+        cmd = parts[3].strip() if len(parts) > 3 else ""
+
+        prev = sessions.get(sess)
+        if prev is None:
+            sessions[sess] = cmd
+            continue
+        prev_is_shell = prev.lower() in _SHELL_PANE_CMDS or not prev
+        cmd_is_shell = cmd.lower() in _SHELL_PANE_CMDS or not cmd
+        if prev_is_shell and not cmd_is_shell:
+            sessions[sess] = cmd
+        elif prev_is_shell == cmd_is_shell and win_act and pane_act and cmd:
+            sessions[sess] = cmd
+    return sessions
+
+
+def _probe_tcp_endpoint(http_url: str, timeout: float = 0.2) -> tuple[bool, str]:
+    import socket
+
+    parsed = urllib.parse.urlparse(http_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True, f"{host}:{port} reachable"
+    except OSError as exc:
+        return False, f"{host}:{port} unreachable ({exc.__class__.__name__})"
+
+
+def inspect_fleet_health(
+    store: MailboxStore,
+    *,
+    now: Any = None,
+) -> dict[str, Any]:
+    """
+    Inspect live endpoint presence, DND guards, Sidecar heartbeat freshness, and Maildir queue
+    counts (`unread`, `claimed`, `done`, `dead`) across all registered agents in one fast pass.
+    """
+    ref_now = now or utc_now()
+    agents = store.load_agents()
+    sidecar_hb = store.read_watcher_heartbeat(sidecar=True, now=ref_now)
+    watch_hb = store.read_watcher_heartbeat(sidecar=False, now=ref_now)
+
+    tmux_sessions: dict[str, str] = {}
+    needs_default_tmux = any(
+        str(c.get("driver") or "none").strip() == "tmux" and not str(c.get("binary") or "").strip()
+        for c in agents.values()
+    )
+    if needs_default_tmux:
+        default_tmux = shutil.which("tmux")
+        if default_tmux:
+            tmux_sessions = _probe_live_tmux_sessions(default_tmux)
+
+    default_bins = {
+        "agy-cli": "agy",
+        "grok-cli": "grok",
+        "codex-cli": "codex",
+        "vscode-chat": "code",
+    }
+
+    totals = {
+        "total": len(agents),
+        "online": 0,
+        "ready": 0,
+        "offline": 0,
+        "passive": 0,
+        "remote_host": 0,
+        "dnd": 0,
+        "unread": 0,
+        "claimed": 0,
+        "done": 0,
+        "dead": 0,
+    }
+    entries: dict[str, dict[str, Any]] = {}
+
+    for aid, cfg in sorted(agents.items()):
+        drv = str(cfg.get("driver") or "none").strip()
+        queues = store.count_box_states(aid)
+        for st_key in ("unread", "claimed", "done", "dead"):
+            totals[st_key] += queues[st_key]
+
+        dnd_active, dnd_detail = is_agent_dnd(cfg, now=ref_now)
+        if dnd_active:
+            totals["dnd"] += 1
+
+        target = cfg.get("session_id") or cfg.get("tmux_session") or cfg.get("http_url")
+        if not target and drv in ("agy-desktop-sidecar", "agy-cli") and cfg.get("cwd"):
+            target = "auto(cwd)"
+        target = str(target or "-")
+
+        presence = "OFFLINE"
+        detail = ""
+
+        if drv == "none":
+            presence = "PASSIVE"
+            detail = "passive inbox (driver=none)"
+
+        elif drv == "tmux":
+            explicit_bin = str(cfg.get("binary") or "").strip()
+            affinity = check_driver_host_affinity(cfg)
+            if affinity is not None and affinity["reason"] == "HOST_MISMATCH":
+                presence = "REMOTE_HOST"
+                detail = affinity["detail"]
+            else:
+                sess_map = _probe_live_tmux_sessions(explicit_bin) if (explicit_bin and os.path.isfile(explicit_bin)) else tmux_sessions
+                raw_sess = str(cfg.get("tmux_session") or aid).strip().lstrip("=")
+                clean_sess = raw_sess.split(":", 1)[0]
+                if clean_sess in sess_map:
+                    cmd_name = sess_map[clean_sess]
+                    presence = "ONLINE"
+                    detail = f"tmux:{clean_sess} ({cmd_name})" if cmd_name else f"tmux:{clean_sess}"
+                else:
+                    presence = "OFFLINE"
+                    detail = f"tmux:{clean_sess} not running"
+
+        elif drv == "agy-desktop-sidecar":
+            raw_cwd = str(cfg.get("cwd") or "").strip()
+            target_needs_nt = bool(raw_cwd and _is_windows_drive_path(raw_cwd))
+            target_needs_posix = bool(raw_cwd and _is_pure_posix_path(raw_cwd))
+            hb_os = str((sidecar_hb or {}).get("host_os") or "")
+            hb_matches_target = bool(
+                sidecar_hb
+                and (not target_needs_nt or hb_os == "nt")
+                and (not target_needs_posix or hb_os != "nt")
+            )
+            affinity = check_driver_host_affinity(cfg)
+            if hb_matches_target and sidecar_hb and sidecar_hb.get("fresh"):
+                presence = "ONLINE"
+                detail = f"sidecar pid={sidecar_hb.get('pid')} host={hb_os} ({sidecar_hb.get('age_seconds')}s ago)"
+            elif hb_matches_target and sidecar_hb:
+                presence = "OFFLINE"
+                detail = f"sidecar heartbeat stale ({sidecar_hb.get('age_seconds')}s ago)"
+            elif affinity is None and os.environ.get("ANTIGRAVITY_LS_ADDRESS"):
+                presence = "ONLINE"
+                detail = "sidecar context active"
+            else:
+                presence = "OFFLINE"
+                detail = "no active sidecar heartbeat"
+
+        elif drv == "opencode-http":
+            url = str(cfg.get("http_url") or "http://127.0.0.1:4096")
+            reachable, tcp_detail = _probe_tcp_endpoint(url)
+            presence = "ONLINE" if reachable else "OFFLINE"
+            detail = tcp_detail
+
+        elif drv in default_bins:
+            affinity = check_driver_host_affinity(cfg)
+            if affinity is not None and affinity["reason"] == "HOST_MISMATCH":
+                presence = "REMOTE_HOST"
+                detail = affinity["detail"]
+            else:
+                explicit_bin = str(cfg.get("binary") or "").strip()
+                bin_name = explicit_bin or default_bins[drv]
+                found = os.path.isfile(explicit_bin) if explicit_bin else (shutil.which(bin_name) is not None)
+                if found:
+                    presence = "READY"
+                    detail = f"{bin_name} ready"
+                else:
+                    presence = "OFFLINE"
+                    detail = f"binary '{bin_name}' not found"
+
+        else:
+            # driver == "command"
+            affinity = check_driver_host_affinity(cfg)
+            if affinity is not None and affinity["reason"] == "HOST_MISMATCH":
+                presence = "REMOTE_HOST"
+                detail = affinity["detail"]
+            else:
+                raw_cmd = cfg.get("command")
+                cmd0 = str(raw_cmd[0]).strip() if isinstance(raw_cmd, list) and raw_cmd else ""
+                if not cmd0:
+                    presence = "OFFLINE"
+                    detail = "empty command list"
+                elif os.path.isfile(cmd0) or shutil.which(cmd0) is not None:
+                    presence = "READY"
+                    detail = f"cmd:{os.path.basename(cmd0)} ready"
+                else:
+                    presence = "OFFLINE"
+                    detail = f"executable '{cmd0}' not found"
+
+        totals_key = presence.lower()
+        if totals_key in totals:
+            totals[totals_key] += 1
+
+        entries[aid] = {
+            "agent_id": aid,
+            "driver": drv,
+            "target": target,
+            "cwd": cfg.get("cwd"),
+            "status": presence,
+            "dnd": dnd_active,
+            "dnd_until": cfg.get("dnd_until") if dnd_active else None,
+            "dnd_reason": cfg.get("dnd_reason") if dnd_active else None,
+            "detail": detail,
+            "dnd_detail": dnd_detail,
+            "queues": queues,
+        }
+
+    return {
+        "checked_at": utc_iso(ref_now),
+        "mailbox_dir": str(store.root),
+        "sidecar_heartbeat": sidecar_hb,
+        "watch_heartbeat": watch_hb,
+        "summary": totals,
+        "agents": entries,
     }

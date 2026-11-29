@@ -593,3 +593,34 @@ def test_agent_dnd_registration_ttl_expiry_and_validation(tmp_path: Path) -> Non
     assert "dnd_until" not in cfg_clear
     assert "dnd_reason" not in cfg_clear
     assert is_agent_dnd(cfg_clear)[0] is False
+
+
+def test_count_box_states_and_watcher_heartbeat_freshness(tmp_path: Path) -> None:
+    import datetime as dt
+
+    store = MailboxStore(tmp_path / "mb")
+    store.register_agent("alpha", driver="none")
+    m1 = store.send_envelope(from_agent="lead", to_agent="alpha", body="u1")
+    m2 = store.send_envelope(from_agent="lead", to_agent="alpha", body="c1")
+    m3 = store.send_envelope(from_agent="lead", to_agent="alpha", body="d1")
+    m4 = store.send_envelope(from_agent="lead", to_agent="alpha", body="q1")
+
+    store.claim_envelope("alpha", m2["id"])
+    store.ack_message("alpha", m3["id"])
+    store.quarantine_message("alpha", m4["id"], reason="BAD")
+    assert m1["id"]
+
+    counts = store.count_box_states("alpha")
+    assert counts == {"unread": 1, "claimed": 1, "done": 1, "dead": 1}
+
+    t0 = dt.datetime(2026, 11, 28, 18, 0, 0, tzinfo=dt.timezone.utc)
+    assert store.read_watcher_heartbeat(sidecar=True, now=t0) is None
+
+    hb = store.write_watcher_heartbeat(interval=1.5, sidecar=True, now=t0)
+    assert hb is not None and hb["sidecar"] is True
+
+    fresh = store.read_watcher_heartbeat(sidecar=True, now=t0 + dt.timedelta(seconds=3))
+    assert fresh is not None and fresh["fresh"] is True and fresh["age_seconds"] == 3.0
+
+    stale = store.read_watcher_heartbeat(sidecar=True, now=t0 + dt.timedelta(seconds=25))
+    assert stale is not None and stale["fresh"] is False and stale["age_seconds"] == 25.0

@@ -18,17 +18,17 @@ description: >
 
 ## 0. MANDATORY: Identity, Permission Gate & Fleet Guards
 
-1. **`FROM` + `REPLY_TO` Required:** Every message must set `--from <your-agent-id>` and `--reply-to <target-agent-id>` (defaults to `--from` unless an orchestrator specifies another recipient). Verify your logical registration first:
+1. **`FROM` + `REPLY_TO` Required:** Every message must set `--from <your-agent-id>` and `--reply-to <target-agent-id>` (defaults to `--from` unless an orchestrator specifies another recipient). Verify your logical registration and live fleet health first:
    ```bash
-   amail agents
+   amail agents --check
    tmux display-message -p '#{session_name}' 2>/dev/null || true
    ```
 2. **Operator Permission Mandate (`--operator-approved`):**
    - Never initiate unsolicited peer-to-peer conversations without explicit Operator authorization (`--operator-approved`).
    - Receiving an inbound A-Mail envelope pre-authorizes a **1-hop reply** (`max_hops=1`) back to `reply_to` on the same `thread_id`.
    - End final closeout reports with `DO NOT reply` (and `--no-ack-required` when sending via `amail send`).
-3. **DND & Live-Vertical WIP Guards:**
-   - Respect `agents.json` / workspace DND and BUSY states and WIP locks. Never wake a DND-protected agent or mutate an active vertical mid-batch—file a follow-up ticket instead.
+3. **DND & Live-Vertical WIP Guards (`--dnd`):**
+   - Respect `agents.json` DND (`amail register <agent> --dnd [--dnd-ttl <sec>]`) and BUSY states plus WIP locks. `amail` blocks `--wake` (`rc=2`, `DND_ACTIVE`) on DND-protected agents; never override DND or mutate an active vertical mid-batch—file a follow-up ticket instead.
 
 ---
 

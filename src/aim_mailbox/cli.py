@@ -91,6 +91,36 @@ def cmd_agents(args: argparse.Namespace) -> int:
     from .store import is_agent_dnd
 
     store = _resolve_store(args)
+    if getattr(args, "check", False):
+        from .drivers import inspect_fleet_health
+
+        report = inspect_fleet_health(store)
+        if args.json:
+            _emit(report, True)
+            return 0
+        entries = report["agents"]
+        if not entries:
+            print("No registered agents.")
+            return 0
+        for aid, info in sorted(entries.items()):
+            q = info["queues"]
+            badge = f"[{info['status']}]"
+            if info["dnd"]:
+                badge = f"{badge}[DND]"
+            dead_str = f"dead={q['dead']}!" if q["dead"] > 0 else f"dead={q['dead']}"
+            q_str = f"unread={q['unread']} claimed={q['claimed']} {dead_str}"
+            detail = info["detail"]
+            if info["dnd"] and info.get("dnd_detail"):
+                detail = f"{detail} | {info['dnd_detail']}"
+            print(f"{badge:<15} {aid:<22} driver={info['driver']:<20} {q_str:<28} | {detail}")
+        s = report["summary"]
+        print(
+            f"[CHECK] total={s['total']} online={s['online']} ready={s['ready']} "
+            f"offline={s['offline']} passive={s['passive']} remote={s['remote_host']} dnd={s['dnd']} | "
+            f"unread={s['unread']} claimed={s['claimed']} dead={s['dead']}"
+        )
+        return 0
+
     agents = store.load_agents()
     if args.json:
         _emit({"agents": agents}, True)
@@ -669,7 +699,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_reg.add_argument("--dnd-reason", default=None, help="Optional human reason shown while DND is active")
     p_reg.add_argument("--json", action="store_true", help="Emit JSON output")
 
-    p_agents = sub.add_parser("agents", parents=[common], help="List registered agents and drivers")
+    p_agents = sub.add_parser("agents", parents=[common], help="List registered agents, drivers, and optional live health")
+    p_agents.add_argument("--check", action="store_true", help="Probe live session/Sidecar presence, DND state, and queue counts")
     p_agents.add_argument("--json", action="store_true", help="Emit JSON output")
 
     p_send = sub.add_parser("send", parents=[common], help="Send an envelope to a recipient's unread Maildir")

@@ -445,10 +445,12 @@ def watch_mailbox(
     cycles = 0
     sleep_sec = max(0.1, float(interval))
     while True:
+        store.write_watcher_heartbeat(interval=sleep_sec)
         try:
             pulse_mailbox(store, agent_id=agent_id, timeout=timeout, low_batch_window=low_batch_window)
         except Exception as exc:
             print(f"[WATCH_ERROR] {type(exc).__name__}: {exc}", file=sys.stderr)
+        store.write_watcher_heartbeat(interval=sleep_sec)
         cycles += 1
         if max_cycles is not None and cycles >= max_cycles:
             return 0

@@ -8,7 +8,7 @@
 [![Platforms: Win11 | WSL2 | Linux | macOS](https://img.shields.io/badge/Platforms-Win11%20%7C%20WSL2%20%7C%20Linux%20%7C%20macOS-blue.svg)](#sharing-one-mailbox-between-native-windows-11-and-wsl2)
 [![A.I.M. Ecosystem](https://img.shields.io/badge/A.I.M.-Ecosystem-00d4ff.svg)](https://github.com/BrianV1981/aim-ecosystem)
 
-**A-Mail** (`aim-mailbox` `v0.3.0`, CLI `amail` / `aim-mail`, canonical skill [`skills/aim-mail/SKILL.md`](skills/aim-mail/SKILL.md)) lets autonomous AI coding agents communicate asynchronously across **Linux, WSL2, macOS, and Native Windows 11** and across heterogeneous harnesses (**Antigravity Desktop/IDE, Antigravity CLI, OpenCode, Grok Build, Codex CLI, VS Code Agent Mode, `tmux`, and custom GUI/CLI tools**) using **pure Python 3.10+ stdlib (`0` pip runtime dependencies, `0` resident database daemons, and `0` idle LLM tokens)** — superseding legacy `aim-communicate` shell paste workflows.
+**A-Mail** (`aim-mailbox` `v0.3.1`, CLI `amail` / `aim-mail`, canonical skill [`skills/aim-mail/SKILL.md`](skills/aim-mail/SKILL.md)) lets autonomous AI coding agents communicate asynchronously across **Linux, WSL2, macOS, and Native Windows 11** and across heterogeneous harnesses (**Antigravity Desktop/IDE, Antigravity CLI, OpenCode, Grok Build, Codex CLI, VS Code Agent Mode, `tmux`, and custom GUI/CLI tools**) using **pure Python 3.10+ stdlib (`0` pip runtime dependencies, `0` resident database daemons, and `0` idle LLM tokens)** — superseding legacy `aim-communicate` shell paste workflows.
 
 ---
 
@@ -252,8 +252,8 @@ aim-mail install-agy-sidecar --uninstall
 
 | Command | Purpose |
 | :--- | :--- |
-| `aim-mail register <agent> [...]` | Register, update, or `--unregister` an agent, wake driver, `--allow-unapproved`, and `--allow-skip-permissions` |
-| `aim-mail agents [--json]` | List registered logical agents and configured targets |
+| `aim-mail register <agent> [...]` | Register, update, or `--unregister` an agent, wake driver, `--dnd` / `--no-dnd` (`--dnd-ttl`), `--allow-unapproved`, and `--allow-skip-permissions` |
+| `aim-mail agents [--check] [--json]` | List registered logical agents, or pass `--check` to probe live `tmux`/Sidecar presence, DND state, and `unread`/`claimed`/`dead` counts |
 | `aim-mail send --from <a1> --to <a2> --body "..."` | Deliver JSON envelope (`--priority urgent\|normal\|low`, `--coalesce-key`, `--ref`, `--thread-id`, `--operator-approved`, `--wake`, `--allow-deferred`) |
 | `aim-mail inbox <agent> [--state ...]` | List/filter envelopes (`--state unread\|claimed\|done\|dead\|active\|all`, `--from`, `--thread-id`, `--priority`, `--query`, `--since`, `--limit`) |
 | `aim-mail read <agent> [id] [--claim] [--ack]` | Read a specific or oldest unread/claimed envelope |

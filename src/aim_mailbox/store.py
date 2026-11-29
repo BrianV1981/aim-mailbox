@@ -300,6 +300,77 @@ class MailboxStore:
             _mkdir_private(box / sub)
         return box
 
+    def count_box_states(self, agent_id: str) -> dict[str, int]:
+        """Count `.json` envelopes across `unread`, `claimed`, `done`, and `dead` without parsing file bodies."""
+        aid = validate_agent_id(agent_id)
+        agent_dir = os.path.join(str(self.boxes_dir), aid)
+        counts: dict[str, int] = {st: 0 for st in BOX_STATES}
+        for st in BOX_STATES:
+            sub_dir = os.path.join(agent_dir, st)
+            if not os.path.isdir(sub_dir):
+                continue
+            try:
+                with os.scandir(sub_dir) as it:
+                    counts[st] = sum(1 for entry in it if entry.is_file() and entry.name.endswith(".json"))
+            except OSError:
+                counts[st] = 0
+        return counts
+
+    def write_watcher_heartbeat(
+        self,
+        *,
+        interval: float = 1.5,
+        sidecar: bool | None = None,
+        now: dt.datetime | None = None,
+    ) -> dict[str, Any] | None:
+        """Non-fatally record a lightweight watcher/Sidecar heartbeat in `locks/` for `<1ms` cross-OS health checks."""
+        is_sidecar = bool(os.environ.get("ANTIGRAVITY_LS_ADDRESS")) if sidecar is None else bool(sidecar)
+        hb_name = "_sidecar_heartbeat.json" if is_sidecar else "_watch_heartbeat.json"
+        ts = now or utc_now()
+        payload: dict[str, Any] = {
+            "pid": os.getpid(),
+            "host_os": os.name,
+            "sidecar": is_sidecar,
+            "interval": float(interval),
+            "updated_at": utc_iso(ts),
+        }
+        try:
+            self.ensure_root()
+            write_json_atomic(self.locks_dir / hb_name, payload)
+            return payload
+        except OSError:
+            return None
+
+    def read_watcher_heartbeat(
+        self,
+        *,
+        sidecar: bool = True,
+        now: dt.datetime | None = None,
+        stale_multiplier: float = 4.0,
+        min_fresh_seconds: float = 10.0,
+    ) -> dict[str, Any] | None:
+        """Read and evaluate freshness of the latest Sidecar or watcher heartbeat file."""
+        hb_name = "_sidecar_heartbeat.json" if sidecar else "_watch_heartbeat.json"
+        hb_path = os.path.join(str(self.locks_dir), hb_name)
+        if not os.path.isfile(hb_path):
+            return None
+        try:
+            with open(hb_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if not isinstance(data, dict) or not data.get("updated_at"):
+                return None
+            updated_dt = parse_utc_iso(str(data["updated_at"]))
+            ref_now = now or utc_now()
+            age_sec = max(0.0, (ref_now - updated_dt).total_seconds())
+            interval = float(data.get("interval") or 1.5)
+            max_age = max(float(min_fresh_seconds), interval * float(stale_multiplier))
+            out = dict(data)
+            out["age_seconds"] = round(age_sec, 2)
+            out["fresh"] = age_sec <= max_age
+            return out
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            return None
+
     # ------------------------------------------------------------------
     # Logical Agent Address Book (agents.json)
     # ------------------------------------------------------------------

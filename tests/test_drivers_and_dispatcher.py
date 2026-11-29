@@ -1140,3 +1140,79 @@ def test_pulse_dnd_guard_skips_pre_claim_and_auto_delivers_after_ttl(tmp_path: P
     assert len(s_after["dispatched"]) == 1
     assert marker.is_file()
 
+
+def test_inspect_fleet_health_across_tmux_sidecar_dnd_and_cross_os(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import datetime as dt
+    from aim_mailbox.dispatcher import watch_mailbox
+    from aim_mailbox.drivers import inspect_fleet_health
+
+    fake_tmux = _make_fake_cli(
+        tmp_path,
+        "fake_tmux_health",
+        (
+            "import sys\n"
+            "if sys.argv[1] == 'list-panes':\n"
+            "    print('aim-live\\t0\\t0\\tbash')\n"
+            "    print('aim-live\\t1\\t1\\tagy.real')\n"
+        ),
+    )
+    fake_cli_bin = _make_fake_cli(tmp_path, "fake_grok_health", "print('{}')\n")
+
+    store = MailboxStore(tmp_path / "mb")
+    store.register_agent("aim-live", driver="tmux", tmux_session="aim-live", binary=str(fake_tmux), dnd=True, dnd_reason="batch")
+    store.register_agent("aim-down", driver="tmux", tmux_session="aim-down", binary=str(fake_tmux))
+    store.register_agent("win-desk", driver="agy-desktop-sidecar", cwd=r"C:\Projects\app")
+    store.register_agent("grok-ready", driver="grok-cli", binary=str(fake_cli_bin), cwd=str(tmp_path))
+    store.register_agent("passive-box", driver="none")
+
+    u1 = store.send_envelope(from_agent="lead", to_agent="aim-live", body="queued")
+    q1 = store.send_envelope(from_agent="lead", to_agent="aim-down", body="dead-msg")
+    store.quarantine_message("aim-down", q1["id"], reason="MAX_ATTEMPTS")
+    assert u1["id"]
+
+    # watch_mailbox inside Windows Sidecar env writes _sidecar_heartbeat.json with host_os="nt"
+    with monkeypatch.context() as mp:
+        mp.setenv("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:59999")
+        # Before Windows heartbeat exists, a POSIX ANTIGRAVITY_LS_ADDRESS must NOT mark Windows C:\ target ONLINE
+        rep_pre = inspect_fleet_health(store)
+        assert rep_pre["agents"]["win-desk"]["status"] == "OFFLINE"
+
+        mp.setattr(os, "name", "nt")
+        assert watch_mailbox(store, agent_id="passive-box", interval=1.5, max_cycles=1) == 0
+
+    rep = inspect_fleet_health(store)
+    agents = rep["agents"]
+    assert agents["aim-live"]["status"] == "ONLINE"
+    assert "agy.real" in agents["aim-live"]["detail"]
+    assert agents["aim-live"]["dnd"] is True
+    assert agents["aim-live"]["queues"]["unread"] == 1
+
+    assert agents["aim-down"]["status"] == "OFFLINE"
+    assert agents["aim-down"]["queues"]["dead"] == 1
+
+    assert agents["win-desk"]["status"] == "ONLINE"
+    assert "sidecar pid=" in agents["win-desk"]["detail"]
+
+    assert agents["grok-ready"]["status"] == "READY"
+    assert agents["passive-box"]["status"] == "PASSIVE"
+    assert rep["summary"]["online"] == 2
+    assert rep["summary"]["ready"] == 1
+    assert rep["summary"]["offline"] == 1
+    assert rep["summary"]["passive"] == 1
+    assert rep["summary"]["dnd"] == 1
+    assert rep["summary"]["dead"] == 1
+
+    # Stale Sidecar heartbeat flips agy-desktop-sidecar to OFFLINE; simulated Windows marks POSIX tmux REMOTE_HOST
+    future = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=60)
+    with monkeypatch.context() as mp:
+        mp.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
+        mp.setattr(os, "name", "nt")
+        mp.setattr(shutil, "which", lambda _name: None)
+        store.register_agent("posix-tmux", driver="tmux", tmux_session="posix-tmux", cwd="/opt/posix/proj")
+        rep_win = inspect_fleet_health(store, now=future)
+        assert rep_win["agents"]["win-desk"]["status"] == "OFFLINE"
+        assert "stale" in rep_win["agents"]["win-desk"]["detail"]
+        assert rep_win["agents"]["posix-tmux"]["status"] == "REMOTE_HOST"
+
