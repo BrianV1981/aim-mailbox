@@ -15,6 +15,7 @@ Using a **Maildir JSON layout** eliminates shared file locks completely:
 ├── locks/
 │   ├── _agents.lock.json           # Atomic O_CREAT|O_EXCL lock for agents.json RMW
 │   ├── _sidecar_heartbeat.json     # Non-fatal Sidecar liveness stamp for cross-OS `amail agents --check`
+│   ├── _dsh_heartbeat.json         # Non-fatal DeepSeek Harness Cordis plugin liveness & loopback bridge stamp
 │   └── <agent_id>.lock.json        # Per-agent dispatch lease with PID + TTL expiry
 └── boxes/
     └── <agent_id>/
@@ -60,7 +61,7 @@ Using a **Maildir JSON layout** eliminates shared file locks completely:
 
 ### Logical Address Book (`agents.json`)
 Maps human/agent-friendly logical names (`aim-joshua`, `aim-auditor`, `copy-cat`) to their host environment and last-mile wake driver (see [Windows 11 & Cross-OS Drivers](windows-11-and-cross-os-drivers.md)):
-- `driver`: `"none"` | `"agy-desktop-sidecar"` | `"agy-cli"` | `"opencode-http"` | `"grok-cli"` | `"codex-cli"` | `"vscode-chat"` | `"tmux"` | `"command"`
+- `driver`: `"none"` | `"agy-desktop-sidecar"` | `"dsh-desktop"` | `"agy-cli"` | `"opencode-http"` | `"grok-cli"` | `"codex-cli"` | `"vscode-chat"` | `"tmux"` | `"command"`
 - `cwd`: Target project workspace root (auto-resolves latest top-level Antigravity `conversation_id` across `/aim-handoff` rotations when `session_id` is omitted)
 - `session_id`: Optional pinned conversation/session UUID (cleared via `--clear-session-id`)
 - `dnd`, `dnd_until`, `dnd_reason`: Optional mechanical Do-Not-Disturb wake guard (`amail register <agent> --dnd [--dnd-ttl <sec>] [--dnd-reason "..."]`, `v0.3.1`) that defers wakes (`DND_ACTIVE`, `attempts=0`) and fails closed (`rc=2`) on `send --wake` unless `--allow-deferred`

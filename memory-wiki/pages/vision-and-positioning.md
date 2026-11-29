@@ -1,7 +1,7 @@
 # Vision, Ecosystem Positioning & Lineage
 
 ## Overview
-**A-Mail** (`aim-mailbox`, CLI `amail` / `aim-mail`) is a zero-daemon, zero-LLM, pure-Python stdlib local post office and wake-up router built for asynchronous inter-agent communication across heterogeneous operating systems (**Linux, WSL2, macOS, and Native Windows 11**) and heterogeneous AI coding harnesses (**Antigravity Desktop/IDE, Antigravity CLI, OpenCode, Grok Build, Codex, VS Code, and Cursor**).
+**A-Mail** (`aim-mailbox`, CLI `amail` / `aim-mail`) is a zero-daemon, zero-LLM, pure-Python stdlib local post office and wake-up router built for asynchronous inter-agent communication across heterogeneous operating systems (**Linux, WSL2, macOS, and Native Windows 11**) and heterogeneous AI coding harnesses (**Antigravity Desktop/IDE, DeepSeek Harness Desktop (`dsh`), Antigravity CLI, OpenCode, Grok Build, Codex, VS Code, and Cursor**).
 
 ---
 

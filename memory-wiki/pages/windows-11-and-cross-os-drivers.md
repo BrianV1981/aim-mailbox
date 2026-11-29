@@ -10,6 +10,7 @@ While [Maildir & Dispatcher Architecture](maildir-and-dispatcher-architecture.md
 | Harness Surface | Driver ID | OS Support | Session Targeting | Needs GUI / Vision? |
 | :--- | :--- | :--- | :--- | :--- |
 | **Antigravity Desktop / IDE** | `agy-desktop-sidecar` | Win11, macOS, Linux | Auto-resolved latest top-level `conversation_id` for `--cwd` via `conversation_summaries.db` (or explicit `--session-id`) + Sidecar `agentapi send-message` | **No** *(works minimized)* |
+| **DeepSeek Harness Desktop (`dsh`)** | `dsh-desktop` | Win11, macOS, Linux | Bundled Cordis plugin (`amail install-hooks --harness dsh`), auto-resolved/minted `session-*` for `--cwd` via `workspaceRegistry` + `sessionController.commands.prompt` | **No** *(works minimized + WSL2 direct)* |
 | **Antigravity CLI (`agy`)** | `agy-cli` | Win11, WSL2, macOS, Linux | Auto-resolved latest top-level `conversation_id` for `--cwd` (or explicit `--session-id`) via `agy --conversation <uuid> -p` | **No** (`0` idle RAM) |
 | **OpenCode Desktop + CLI** | `opencode-http` | Win11, WSL2, macOS, Linux | `POST http://127.0.0.1:4096/session/<id>/message` | **No** |
 | **VS Code (`v1.145+`)** | `vscode-chat` | Win11, macOS, Linux | `code chat -m agent -r` | **No** |
@@ -31,7 +32,17 @@ While [Maildir & Dispatcher Architecture](maildir-and-dispatcher-architecture.md
 - **Verified Live Behavior:** Hot-loads within ~10 seconds of enabling in `config.json` with **zero app restart**, auto-resolves the latest top-level (`nesting_depth = 0`, `killed = 0`) `conversation_id` matching `--cwd` (`workspace_uris`) across `/aim-handoff` session rotations (`v0.2.1`), injects messages as `MESSAGE_PRIORITY_HIGH` even while `Antigravity.exe` is minimized (`Rect = -31992,-32000`), and respects Antigravity's native `MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION` queue when the target session is mid-turn. Note: after pulling new `aim-mailbox` Python code on Windows, terminate the running `sidecar_runner.py` PID (`restart_policy: on-failure` respawns it immediately with updated modules).
 - **Shared Cross-OS Watcher Host-Affinity Guard (`v0.2.2`, `#18`) & Sidecar Heartbeat (`v0.3.1`, `#21`):** When Windows 11 Sidecar `watch` shares `%USERPROFILE%\.aim\mailbox` with WSL2/POSIX agents, `check_driver_host_affinity()` in `drivers.py` and pre-claim gating in `pulse_mailbox()` skip opposite-OS targets (`driver=tmux` without a Windows binary and pure-POSIX `/...` `cwd`/binaries on `nt` as `HOST_MISMATCH`; `driver=agy-desktop-sidecar` without `ANTIGRAVITY_LS_ADDRESS` as `SIDECAR_CONTEXT_REQUIRED` and Windows `<drive>:\` `cwd`/binaries on POSIX as `HOST_MISMATCH`) *before* acquiring agent locks or claiming unread files—preserving `attempts = 0` across multi-OS watch loops. Each `watch_mailbox()` cycle also writes a non-fatal `locks/_sidecar_heartbeat.json` (`pid`, `host_os`, `interval`, `updated_at`) so `amail agents --check` in WSL2 can verify live Windows Sidecar health in `<1ms` without spawning `powershell.exe` (and without mistaking a WSL2 `agy` CLI `ANTIGRAVITY_LS_ADDRESS` for a Windows `nt` Sidecar).
 
-### B. Antigravity CLI (`agy-cli` on Native Windows 11, WSL2 & Linux)
+### B. DeepSeek Harness Desktop (`dsh-desktop` + `install-hooks --harness dsh` — `v0.3.2`, `#23`)
+- **Three Desktop Architectural Boundaries (`v0.2.2+`):**
+  1. **Ephemeral Authenticated Host Port:** `@deepseek-ai/dsh-desktop-host` binds `ctx.webServer` on `--port 0` behind an in-memory 32-byte `BrowserAuth` `launchToken` sent exclusively over private Node IPC (`process.send`) to the Electron shell, rejecting external HTTP calls with `401`.
+  2. **Headless CLI Isolation:** `dsh.cmd --profile headless` disables `deepseek-account` and `credentials` in its `cordis.patch.yml` and cannot drive or update open Desktop GUI sessions.
+  3. **Windows 11 `pwsh` Win32 ACL Sandbox (`@deepseek-ai/dsh-sandbox-windows-acl`):** Default `workspace-write` confines PowerShell subprocesses via restricted-token SIDs strictly to `<workspaceRoot>` + `%TEMP%` (`additionalWritableRoots` applies only to `tool-fs`, not `pwsh`), blocking `amail` writes to `%USERPROFILE%\.aim\mailbox` without per-command approval prompts unless mediated by a Host-plane tool.
+- **Zero-Dependency Cordis Plugin Solution (`src/aim_mailbox/dsh_plugin.py`):**
+  - Installed/uninstalled non-destructively via `amail install-hooks --harness dsh` into `%USERPROFILE%\.dsh\profiles\desktop\aim-mailbox-plugin\{package.json,index.js}` (`engines.dsh: ">=0.1.0-0"`) and `%USERPROFILE%\.dsh\profiles\desktop\cordis.patch.yml` — **hot-reloaded in `<2s` by `@deepseek-ai/dsh-hmr` with zero app restart**, plus `%USERPROFILE%\.dsh\skills\aim-mail\SKILL.md`.
+  - **Authenticated Loopback Wake Bridge + Heartbeat:** Binds `127.0.0.1:0`, writes a 32-byte bearer token to `%USERPROFILE%\.dsh\aim-mailbox-bridge.token` (`0600`), and refreshes `locks/_dsh_heartbeat.json` (`pid`, `host_os`, `http_url`, `token_file`, `interval`, `updated_at`) every `5s`. Because WSL2 localhost forwarding reaches `127.0.0.1:<port>` directly and `_translate_local_bridge_path()` maps `C:\...` ↔ `/mnt/c/...`, **both Windows Sidecar `watch` and direct WSL2 `amail send --wake` wake DeepSeek Harness Desktop synchronously** (`mode: "queue"` via `sessionController.commands.prompt`). When `DeepSeek Harness.exe` is closed, `check_driver_host_affinity()` skips pre-claim (`DSH_BRIDGE_UNAVAILABLE`, `attempts = 0`).
+  - **Host-Plane `aim_mail` Tool & `<1ms` `agent/pre-step` Hook:** Registers `aim_mail` on `ctx.tools` (pinned to `$AIM_MAILBOX_DIR` and allowlisted mail subcommands, executing in Node outside `pwsh-sandbox` so `workspace-write` ACL confinement stays intact) and injects `<system-reminder>` unread mail notices on `agent/pre-step`.
+
+### C. Antigravity CLI (`agy-cli` on Native Windows 11, WSL2 & Linux)
 - **Native Windows Support:** Official Windows 10/11 (`x64`/`ARM64`) CLI (`irm https://antigravity.google/cli/install.ps1 | iex`) plus native `win_amd64` wheels for the `google-antigravity` Python SDK (`pip install google-antigravity`). Note: `sidecar.json` lifecycle management is Desktop/IDE-only; `agy` CLI uses OS schedulers (`cron` / `schtasks`) + headless resume.
 - **Pinning & Verifying the Exact Session:**
   1. First headless turn (`agy --output-format json -p "..."`) returns `"conversation_id": "<uuid>"` in stdout JSON; persist this UUID in `agents.json`.
@@ -44,27 +55,27 @@ While [Maildir & Dispatcher Architecture](maildir-and-dispatcher-architecture.md
   Boots the exact historical session in `cwd`, executes tool calls, appends the turn to `conversations/<uuid>.db`, prints a JSON receipt, and exits cleanly (`0` idle RAM). Permission skipping (`--dangerously-skip-permissions`) is **disabled by default** and opt-in per registered agent (`--allow-skip-permissions` / `--dangerously-skip-permissions`). Never hold the same `<uuid>` open simultaneously in an interactive terminal window.
 - **WSL2 → Windows Subprocess Trap:** Whenever invoking `powershell.exe` or Windows Python from WSL2, always close stdin (`< /dev/null` and `-NoLogo -NonInteractive -NoProfile`) so PowerShell never hangs waiting on open stdin.
 
-### C. OpenCode Desktop + CLI (`opencode-http`)
+### D. OpenCode Desktop + CLI (`opencode-http`)
 - OpenCode's Desktop app and TUI share a local background server (`opencode serve --port 4096 --hostname 127.0.0.1`, optional basic auth via `OPENCODE_SERVER_USERNAME` / `OPENCODE_SERVER_PASSWORD`).
 - Create sessions via `POST /session` and inject prompts into an exact live session via `POST http://127.0.0.1:4096/session/<session_id>/message` — updating both GUI and CLI clients in real time.
 
-### D. VS Code `v1.145+` (`vscode-chat`)
+### E. VS Code `v1.145+` (`vscode-chat`)
 - Verified on Windows 11 (`Microsoft VS Code\bin\code.cmd`):
   - `code.exe chat -m agent -r "<prompt>"` (`--reuse-window`) routes a prompt directly into Agent Mode inside an active window.
   - `code-tunnel.exe agent` (`host`, `ps`, `endpoints`, `logs`, `stop`) publishes live machine-readable JSON agent-host endpoints under `<user-data-dir>/agent-host/local-endpoint/entries/`.
 
-### E. Grok Build (`grok-cli` — `xAI.GrokBuild`)
+### F. Grok Build (`grok-cli` — `xAI.GrokBuild`)
 - Installs natively on Windows 11 (`winget install xAI.GrokBuild` or `irm https://x.ai/cli/install.ps1 | iex`) and POSIX (`install.sh`), storing named sessions under `%USERPROFILE%\.grok\sessions` (`~/.grok/sessions`).
 - Headless stateful execution:
   ```powershell
   grok --resume <session-id> --cwd <project_dir> --no-auto-update --output-format json -p "Check aim-mail inbox"
   ```
 
-### F. OpenAI Codex (`codex-cli` vs. Windows Store GUI)
+### G. OpenAI Codex (`codex-cli` vs. Windows Store GUI)
 - **Headless / Server (`codex app-server --listen stdio://`):** Full JSON-RPC 2.0 control (`thread/resume` + `turn/start` targeting an exact `threadId`).
 - **Windows Store Desktop GUI (`Codex.app`):** Retains an exclusive writer lock on open GUI threads (`"thread <id> already has an active writer"`), blocking external RPC attachment while open in the GUI sidebar.
 
-### G. Cursor, Windsurf & The Optional `command` (Lars GUI Vision) Fallback
+### H. Cursor, Windsurf & The Optional `command` (Lars GUI Vision) Fallback
 - **Cursor Headless CLI:** `cursor-agent -p "<prompt>" --workspace <path> --output-format json` (`irm 'https://cursor.com/install?win32=true' | iex`) supports headless runs.
 - **Closed Desktop GUI Panels (`Cursor` Composer, `Windsurf` Cascade, `Codex` Store GUI):** Expose no external CLI/URI/HTTP endpoint to inject into an already-open sidebar chat. For persistent visible GUI sessions on these editors, the optional **Lars local vision + Win32 UIA driver** enforces a 4-gate safety sequence:
   1. Tag mail-enabled GUI chats with a unique sidebar prefix (`[MAIL:<agent>]`).
