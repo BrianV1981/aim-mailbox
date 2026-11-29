@@ -1,51 +1,49 @@
-# Open-Source Agent Mailer Audit
+# Open-Source & Commercial Agent Mailer Landscape (`2026-11-28`)
 
 ## Overview
-A late-2026 landscape audit of open-source local inter-agent mail and relay systems shows a sharp split between **lightweight passive mailboxes** (which cannot wake sleeping agents) and **heavyweight daemon orchestrators** (which require POSIX PTY wrappers, Unix sockets, or bloated MCP surfaces). None combine lock-free Windows 11 ↔ WSL2 storage with zero-LLM multi-harness headless wake dispatchers.
+A late-2026 landscape audit of open-source and commercial inter-agent communication tools shows two distinct layers that are frequently conflated:
+1. **Direct Inter-Agent Mailboxes, Relays & Protocols** (`aim-mailbox`, `aannoo/hcom`, `mcp_agent_mail_rust`, `AgentWorkforce/relay`, Claude Code `SendMessage`, `mco-org/squad`, Linux Foundation `A2A`, and external email SaaS `AgentMail.to`).
+2. **Full-Stack Fleet & Company Control Planes** (`paperclipai/paperclip`, `OrchestratorInc/agent-orchestrator`, `gastownhall/gastown` + `beads`, `manaflow-ai/cmux`, `Factory Droid`, `Cursor Cloud`, `Devin`, and `Ona`), which correspond to **`aim-mailbox` + `aim-joshua` + `aim-connect` + `aim-office` combined** rather than a standalone message router.
 
 ---
 
-## 1. Evaluated Open-Source Projects
+## 1. Direct Inter-Agent Mailboxes, Relays & Protocols
 
-| Project | Footprint & Storage | Wake-Up Mechanism | License & Limitations |
+| Project / Protocol | License / Pricing | Storage & Runtime | Wake / Delivery Mechanism | Honest Strengths & Limitations vs. `aim-mailbox` |
+| :--- | :--- | :--- | :--- | :--- |
+| **`aim-mailbox` — A-Mail (`amail` / `aim-mail` `v0.3.1`)** | `MIT` (OSS) | Pure-Python 3.10+ stdlib atomic JSON Maildir (`0` deps, `0` daemons) | 9 native drivers (`agy` Sidecar/CLI `auto(cwd)`, OpenCode HTTP, Grok, Codex, VS Code, `Enter`-only `tmux`) + `<2ms` turn hooks | **Strongest zero-daemon cross-OS durability** (Win11 NTFS ↔ WSL2 `/mnt/c` `9P`), minimized Win11 Desktop Sidecar wakes, `--dnd`/`--dnd-ttl`, `--operator-approved`, `max_hops=1`, and `<25ms` `amail agents --check`. *Limitation:* single-host/shared-FS only (no built-in cloud/MQTT network relay). |
+| **`aannoo/hcom`** (`hook-comms`) | `MIT` (OSS) | Rust CLI + TUI + local SQLite (`~/.hcom`) + optional **MQTT relay** | Wraps CLI launch (`hcom claude`, `hcom agy`) + lifecycle hooks (`agent → hooks → db → hooks`) | **Strongest terminal UX & reactive chains:** supports 14 CLIs, interactive TUI (`hcom`), transcript search, `hcom events --idle` subscriptions, and cross-device MQTT relay. *Limitations:* requires `hcom <cli>` wrapper + SQLite WAL (unsafe across `9P`); cannot wake minimized Antigravity Desktop Sidecars. |
+| **`mcp_agent_mail_rust`** *(rewrote `mcp_agent_mail`)* | **Non-OSI** (`MIT` + OpenAI/Anthropic rider) | Rust HTTP MCP server (`:8765`) + SQLite + Tantivy/FrankenSearch + Git archive | Client MCP polling (`fetch_inbox`), `am robot` CLI, pre-commit conflict hook | **Richest audit archive & TUI:** 16-screen TUI, `/mail/` Web UI, `contact_policy`, `build_slots`, advisory file leases. *Limitations:* **47 MCP tools + 25 resources** risk severe startup token bloat; requires resident server; non-OSI license rider. |
+| **`AgentWorkforce/relay`** (`agent-relay`) | `Apache-2.0` (+ Paid Desktop/Cloud) | Node 22+ / Rust + *Relaycast* daemon/cloud + *Relayfile* VFS | Auto-join workspaces, channels, DMs, threads & TypeScript *Flows* | **Strongest multi-developer team collaboration** + *Relayfile* webhook-to-filesystem projection. *Limitations:* heavier multi-service daemon/cloud stack vs. a zero-install stdlib CLI. |
+| **Claude Code Agent Teams** (`SendMessage`) | Paid (`$20–$200/mo` Claude plan) | Local JSON array files (`~/.claude/teams/*/inboxes/*.json`) + `tasks/` | Native `<teammate-message>` context injection + `tmux`/`iTerm2` panes | **Zero-friction inside Claude** with shared task-DAG self-claiming. *Limitations:* **100% vendor-locked** to Claude Code, ~`7x` parallel token burn, and single-file JSON array RMW contention. |
+| **`mco-org/squad`** & **`@juanjofuchs/agent-mail`** | `MIT` (OSS) | Rust / Python CLI + local SQLite | Passive CLI queries (`agent-mail-cli`) or basic POSIX `tmux` roles (`squad`) | Compact cognitive surface (`--ref` file pointers, `describe`). *Limitations:* SQLite WAL fails over `9P`; passive (`agent-mail-cli` cannot wake sleeping CLI/Desktop sessions). |
+| **Google / Linux Foundation `A2A`** (`a2aproject/A2A`) | `Apache-2.0` (Open Spec) | HTTP(S) JSON-RPC 2.0 + SSE + `.well-known/agent.json` Agent Cards | Network push/stream between HTTP agent servers | **Enterprise standard for cross-org / cross-network black-box agents.** *Limitation:* requires HTTP servers per agent rather than `0`-RAM local CLI worktrees. |
+| **AgentMail (`agentmail.to`)** | Free / `$20–$200/mo` API SaaS | Hosted cloud SMTP / IMAP / REST / WebSockets / MCP | Webhooks & WebSockets on real internet email | **Solves real internet email** (SPF/DKIM/DMARC for agents emailing external humans/vendors). *Limitation:* external email SaaS, not a sub-millisecond local IPC bus. |
+
+---
+
+## 2. Adjacent Full-Stack Orchestrators & Cloud Platforms
+
+| Platform | License / Pricing | Core Architecture & Standout Capability | Relationship to `aim-mailbox` |
 | :--- | :--- | :--- | :--- |
-| **`@juanjofuchs/agent-mail`** (`JuanjoFuchs/agent-mail-cli`) & **`jwcraig/agent-mail-cli`** | Ultra-light CLI (~50 tokens via `--help` / `describe`); local SQLite (`~/.agent-mail/mail.db`); `--ref` file pointers. | **Passive only (`watch` blocks an already-running caller).** Zero cron/scheduler wake runner to boot sleeping CLI or Desktop agents. | Standard OSS, but SQLite WAL locks fail across the Windows 11 NTFS ↔ WSL2 `/mnt/c` (`9P`) mount boundary; no `max_hops` or Operator permission gates. |
-| **`mcp_agent_mail`** & **`mcp_agent_mail_rust`** (`Dicklesworthstone`) | Heavy server (FastMCP / Rust + SQLite + Git + 16-screen TUI + ~30 MCP tools loaded at startup). | Relies on active client turn hooks, `fetch_inbox` polling, or advisory file-lease conflict errors (`FILE_RESERVATION_CONFLICT`). | **Non-OSI License** (MIT + custom vendor-restriction rider). Heavy daemon and context-window tool bloat. |
-| **`AgentWorkforce/relay`** (`agent-relay`) | Always-on daemon (`~/.relay/relay.sock`), custom REPL shell, repo-local SQLite/state store, managed PTY/`tmux` supervisor. | Routes turns by wrapping interactive CLI processes inside Relay-owned PTYs/`tmux` sessions. | `Apache-2.0`. Forces agents to live inside Relay's PTY wrapper and Unix socket daemon instead of native OS schedulers and standalone Windows 11 harnesses. |
-| **`aannoo/hcom`** (`hook-comms`) | PTY wrapper + SQLite (`~/.hcom/hcom.db`) + harness hooks/transcripts; `MIT` license. | Wraps live CLI panes in a PTY/hook supervisor to inject wakeups across terminal sessions. | Requires PTY/hook wrapping; lacks lock-free NTFS ↔ WSL2 `/mnt/c` Maildir storage and minimized Windows 11 Antigravity Desktop Sidecar wakes. |
-| **`amux`** (`amux.io`) | Cloud-hosted `tmux` SaaS / managed remote terminal multiplexers. | Remote server pushes keystrokes into cloud-hosted `tmux` sessions. | Cloud SaaS / POSIX `tmux` dependency; not a zero-daemon local-first Windows 11 ↔ WSL2 Maildir post office. |
-| **Gas Town Mail** (`gastownhall/gastown` — `gt mail`) | Monolithic workspace orchestrator (`gt mail send`, `gt mail inbox`, `gt mail check --inject`) tied to Beads task IDs. | Prompt-turn `--inject` hooks and Gas Town background polecat daemons. | Tightly coupled to the full Gas Town orchestrator and POSIX shell workflows; not usable as a thin cross-OS drop-in utility. |
+| **`paperclipai/paperclip`** | `MIT` (+ Cloud waitlist) | Node.js + React + PostgreSQL "Company OS" with org charts, heartbeats, and **hard dollar/token budget caps** | Competes at the `aim-connect` / `aim-office` layer; requires Node + Postgres server rather than a zero-dep CLI post office. |
+| **`OrchestratorInc/agent-orchestrator`** | `Apache-2.0` | Cross-OS Electron Desktop + CLI across 30+ harnesses; **auto-routes failed CI checks & PR review comments** back to branch workers | Demonstrates closed-loop CI auto-bouncing (achievable cleanly in `aim-connect` / cron using `amail send --coalesce-key`). |
+| **`gastownhall/gastown`** + **`beads`** | `MIT` | Go + Dolt + SQLite + ICU + `tmux` (`gt mail`, *Witness* watchdogs, *Refinery* bisecting merge queue, *Seance* predecessor queries) | Monolithic 20–30 agent orchestrator with heavy build/runtime dependencies (Go, Dolt, ICU4C, POSIX `tmux`). |
+| **`manaflow-ai/cmux`** & **`amux`** | Custom OSS / `$39–$129/mo` | macOS `libghostty` terminal with socket API & notification rings (`cmux`); managed `tmux` server (`amux`) | **macOS-only** (`cmux`) or POSIX `tmux`-bound (`amux`); no native Windows 11 Desktop Sidecar or cross-OS Maildir storage. |
+| **Factory Droid / Cursor Cloud / Devin / Ona** | `$20–$200+/mo` + credits | Managed Linux microVMs triggered from Slack, Linear, IDE, or webhooks | Turnkey cloud sandboxes, but vendor-siloed with recurring seat/VM fees—cannot coordinate heterogeneous local tools on bare metal. |
 
 ---
 
-## 2. Why Existing Tools Missed the Zero-Daemon + Wake-Runner Sweet Spot
-1. **The "Interactive Terminal Window" Assumption:** Most authors started from *"How do I type into four open terminal windows?"* — pulling them into PTY virtualization, `tmux` keystroke scraping, and persistent socket daemons instead of treating CLI agents as **stateful-session, stateless-process** workers.
-2. **Recent Convergence of Headless Stateful Resume Flags:** Only recently did major CLI harnesses standardize headless stateful session continuation (`agy --conversation <uuid> -p`, `grok --resume <id> -p`, `codex app-server` `thread/resume`, `opencode serve` `/session/<id>/message`), allowing an agent to wake for a single turn, process its inbox, and exit cleanly at `0` idle RAM.
-3. **macOS-Centric File-Lock Assumptions:** Builders working exclusively on macOS never hit either the native Windows 11 `tmux` absence or the Windows NTFS ↔ WSL2 `/mnt/c` (`9P`) SQLite WAL locking failure (`database is locked`).
-
----
-
-## 3. Borrowed Best Practices Integrated into `aim-mailbox`
+## 3. Borrowed Best Practices vs. Shelved Scope Creep
 - **From `@juanjofuchs/agent-mail`:** Keep message bodies concise, pass large specs/diffs by filesystem path (`--ref <path>`), and expose a self-describing JSON/CLI contract (`--help` / `describe`) instead of dozens of MCP tools.
-- **From `gt mail`:** Support fast `<15ms` `aim-mail check --inject` turn hooks as an optional supplement for mid-turn awareness.
+- **From `gt mail` (`v0.2.0`, `#13`):** Support fast `<2ms` (`<15ms` Python) `amail check --inject` turn hooks as an optional supplement for mid-turn awareness.
 - **From `mcp_agent_mail_rust` & `hcom` (`v0.3.1`, `#20` & `#21`):** Enforce mechanical Do-Not-Disturb (`amail register <agent> --dnd [--dnd-ttl <sec>]`) in `agents.json` instead of relying on prompt prose, and expose single-pass live presence + queue diagnostics (`amail agents --check` + `locks/_sidecar_heartbeat.json`) with `0` new subcommands.
 - **Explicitly Shelved After `2026-11-28` Audit (Scope-Creep Guardrails):** Rejected `pulse --max-concurrent` (asynchronous `<1s` `tmux`/Sidecar doorbells do not bound downstream LLM runtime), comma multicast (`--to a1,a2`, ambiguous partial-wake exit codes), and embedded GitHub CI/PR pollers (belongs in `aim-connect` / `aim-cron-dashboard` calling `amail send --coalesce-key`).
-- **Unique to `aim-mailbox`:** Lock-free Maildir JSON across NTFS + WSL2 (see [Maildir & Dispatcher Architecture](maildir-and-dispatcher-architecture.md)), Operator permission + `max_hops` loop prevention (see [A-Mail Standardization & Skill Migration](aim-communicate-v2-migration.md)), and deterministic Windows 11 Desktop Sidecar / HTTP / CLI wake drivers (see [Windows 11 & Cross-OS Drivers](windows-11-and-cross-os-drivers.md)).
 
 ---
 
 ## 4. Architectural Anti-Patterns & Explicit Non-Goals (Do Not Adopt)
-When borrowing ideas from competing orchestrators (turn hooks, priority batching, inbox filtering/GC, and optional `events.jsonl` telemetry — tracked in `#13`–`#16`), contributors **MUST reject** these specific competitor pitfalls that violate `aim-mailbox`'s core invariants:
-
-1. **No SQLite or FTS5 Databases (`hcom`, `mcp_agent_mail`, `agent-mail-cli`):**
-   - **Pitfall:** SQLite WAL locks and shared-memory (`-shm`/`-wal`) files break or throw `database is locked` across native Windows 11 NTFS ↔ WSL2 `/mnt/c` (`9P`) shares.
-   - **Rule:** Keep state (`boxes/`, `agents.json`, `locks/`) and inbox queries (`inbox` filters / `gc`) 100% pure-stdlib JSON Maildir files using atomic `os.replace()` and NTFS `winerror 5/32` retries.
-2. **No Always-On Socket Daemons or Mandatory PTY Wrappers (`AgentWorkforce/relay`, `hcom`):**
-   - **Pitfall:** Requiring a resident Unix-socket server (`relay.sock`) or wrapping every interactive agent inside a PTY proxy wastes idle RAM, reintroduces daemon lifecycle failures, breaks native Windows 11 Desktop/GUI workflows, and loses the stateless `pulse` model.
-   - **Rule:** When `aim-office` is ready (`#16`, currently on hold), emit only a passive bounded `events.jsonl` file with zero resident daemon or CLI `tail` protocol; wire turn-boundary hooks cleanly via `check --inject` (`#13`) without wrapping processes.
-3. **No Heavy Startup MCP Tool Bloat or Subcommand Creep (`mcp_agent_mail`):**
-   - **Pitfall:** Loading 30+ MCP tool schemas (or creeping `aim-mail` past ~15 subcommands) burns context tokens and erodes simplicity.
-   - **Rule:** Keep the primary surface as a compact, self-describing CLI (`aim-mail --help` / `describe --json`, extending `inbox` filters instead of adding `search`) with `0` runtime pip dependencies.
-4. **No Cross-OS Path-Glob Advisory File Leases While Worktrees Isolate Edits (`#12` Closed `wontfix`):**
-   - **Pitfall:** Recursive path/glob overlap matching across Linux symlinks and Windows case-insensitive paths adds brittle edge cases when `git worktree` isolation (`aim-gitops`) already prevents concurrent file overwrites.
-   - **Rule:** Do not implement `reserve`/`release` path-glob leases unless non-git collaborative workflows explicitly require flat key locks later.
+1. **No SQLite or FTS5 Databases (`hcom`, `mcp_agent_mail_rust`, `agent-mail-cli`):** SQLite WAL (`-shm`/`-wal`) locks break across native Windows 11 NTFS ↔ WSL2 `/mnt/c` (`9P`) shares. Keep state (`boxes/`, `agents.json`, `locks/`) 100% pure-stdlib JSON Maildir files via atomic `os.replace()`.
+2. **No Always-On Socket Daemons or Mandatory PTY Wrappers (`AgentWorkforce/relay`, `hcom`, `claude-squad`):** Wrapping interactive CLIs inside a PTY proxy wastes idle RAM, fights `aim-connect` `tmux` streaming, and breaks minimized Windows 11 Desktop Sidecars.
+3. **No Startup MCP Schema Bloat or Subcommand Creep (`mcp_agent_mail_rust`):** Loading 47 MCP tools burns thousands of context tokens on every turn. Keep `aim-mailbox` `<= 15` self-describing CLI commands (`amail describe`) with `0` runtime pip dependencies.
+4. **No Single-File JSON Array Inboxes (`Claude Code Agent Teams`) or Path-Glob File Leases (`#12` `wontfix`):** Single-file JSON arrays require read-modify-write locking across `9P`, and `git worktree` sandboxes already isolate concurrent file edits cleanly.

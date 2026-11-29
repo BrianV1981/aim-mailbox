@@ -10,10 +10,12 @@ When native Windows 11 harnesses (`Antigravity.exe`, `agy.exe`, `grok.exe`, `cod
 
 Using a **Maildir JSON layout** eliminates shared file locks completely:
 ```text
-~/.aim/mailbox/                 # (or %USERPROFILE%\.aim\mailbox shared via AIM_MAILBOX_DIR)
-├── agents.json                 # Logical agent address book & driver config
+~/.aim/mailbox/                     # (or %USERPROFILE%\.aim\mailbox shared via AIM_MAILBOX_DIR)
+├── agents.json                     # Logical agent address book, driver config & mechanical DND state
 ├── locks/
-│   └── <agent_id>.lock.json    # Per-agent dispatch lease with PID + TTL expiry
+│   ├── _agents.lock.json           # Atomic O_CREAT|O_EXCL lock for agents.json RMW
+│   ├── _sidecar_heartbeat.json     # Non-fatal Sidecar liveness stamp for cross-OS `amail agents --check`
+│   └── <agent_id>.lock.json        # Per-agent dispatch lease with PID + TTL expiry
 └── boxes/
     └── <agent_id>/
         ├── tmp/                # Staging write target before atomic rename
@@ -59,8 +61,9 @@ Using a **Maildir JSON layout** eliminates shared file locks completely:
 ### Logical Address Book (`agents.json`)
 Maps human/agent-friendly logical names (`aim-joshua`, `aim-auditor`, `copy-cat`) to their host environment and last-mile wake driver (see [Windows 11 & Cross-OS Drivers](windows-11-and-cross-os-drivers.md)):
 - `driver`: `"none"` | `"agy-desktop-sidecar"` | `"agy-cli"` | `"opencode-http"` | `"grok-cli"` | `"codex-cli"` | `"vscode-chat"` | `"tmux"` | `"command"`
-- `cwd`: Target project workspace root
-- `session_id`: Pinned conversation/session UUID (updated automatically on first headless run or during `/aim-handoff` session rotation)
+- `cwd`: Target project workspace root (auto-resolves latest top-level Antigravity `conversation_id` across `/aim-handoff` rotations when `session_id` is omitted)
+- `session_id`: Optional pinned conversation/session UUID (cleared via `--clear-session-id`)
+- `dnd`, `dnd_until`, `dnd_reason`: Optional mechanical Do-Not-Disturb wake guard (`amail register <agent> --dnd [--dnd-ttl <sec>] [--dnd-reason "..."]`, `v0.3.1`) that defers wakes (`DND_ACTIVE`, `attempts=0`) and fails closed (`rc=2`) on `send --wake` unless `--allow-deferred`
 - `tmux_session` / `http_url`: Optional driver-specific endpoint metadata
 
 ---
