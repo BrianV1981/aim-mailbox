@@ -28,7 +28,9 @@ A late-2026 landscape audit of open-source local inter-agent mail and relay syst
 ## 3. Borrowed Best Practices Integrated into `aim-mailbox`
 - **From `@juanjofuchs/agent-mail`:** Keep message bodies concise, pass large specs/diffs by filesystem path (`--ref <path>`), and expose a self-describing JSON/CLI contract (`--help` / `describe`) instead of dozens of MCP tools.
 - **From `gt mail`:** Support fast `<15ms` `aim-mail check --inject` turn hooks as an optional supplement for mid-turn awareness.
-- **Unique to `aim-mailbox`:** Lock-free Maildir JSON across NTFS + WSL2 (see [Maildir & Dispatcher Architecture](maildir-and-dispatcher-architecture.md)), Operator permission + `max_hops` loop prevention (see [Unified Skill Strategy (`aim-communicate` v2)](aim-communicate-v2-migration.md)), and deterministic Windows 11 Desktop Sidecar / HTTP / CLI wake drivers (see [Windows 11 & Cross-OS Drivers](windows-11-and-cross-os-drivers.md)).
+- **From `mcp_agent_mail_rust` & `hcom` (`v0.3.1`, `#20` & `#21`):** Enforce mechanical Do-Not-Disturb (`amail register <agent> --dnd [--dnd-ttl <sec>]`) in `agents.json` instead of relying on prompt prose, and expose single-pass live presence + queue diagnostics (`amail agents --check` + `locks/_sidecar_heartbeat.json`) with `0` new subcommands.
+- **Explicitly Shelved After `2026-11-28` Audit (Scope-Creep Guardrails):** Rejected `pulse --max-concurrent` (asynchronous `<1s` `tmux`/Sidecar doorbells do not bound downstream LLM runtime), comma multicast (`--to a1,a2`, ambiguous partial-wake exit codes), and embedded GitHub CI/PR pollers (belongs in `aim-connect` / `aim-cron-dashboard` calling `amail send --coalesce-key`).
+- **Unique to `aim-mailbox`:** Lock-free Maildir JSON across NTFS + WSL2 (see [Maildir & Dispatcher Architecture](maildir-and-dispatcher-architecture.md)), Operator permission + `max_hops` loop prevention (see [A-Mail Standardization & Skill Migration](aim-communicate-v2-migration.md)), and deterministic Windows 11 Desktop Sidecar / HTTP / CLI wake drivers (see [Windows 11 & Cross-OS Drivers](windows-11-and-cross-os-drivers.md)).
 
 ---
 
