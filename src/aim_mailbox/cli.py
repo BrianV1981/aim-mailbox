@@ -728,7 +728,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.add_argument("--priority", choices=PRIORITY_LEVELS, default="normal", help="Envelope priority lane (urgent, normal, low; default: normal)")
     p_send.add_argument("--coalesce-key", default=None, help="Optional key to coalesce duplicate unread wakes")
     p_send.add_argument("--wake", action="store_true", help="Immediately trigger a pulse dispatch for recipient")
-    p_send.add_argument("--allow-deferred", action="store_true", help="Treat BUSY_DEFERRED/AGENT_LOCK_HELD/LOW_PRIORITY_BATCH_WINDOW as exit 0 on --wake")
+    p_send.add_argument(
+        "--allow-deferred",
+        action="store_true",
+        help="Treat DND_ACTIVE, BUSY_DEFERRED, AGENT_LOCK_HELD, LOW_PRIORITY_BATCH_WINDOW, and cross-OS skips (HOST_MISMATCH/SIDECAR_CONTEXT_REQUIRED/DSH_BRIDGE_UNAVAILABLE) as exit 0 on --wake",
+    )
     p_send.add_argument("--json", action="store_true", help="Emit JSON output")
 
     p_inbox = sub.add_parser("inbox", parents=[common], help="List envelopes in an agent's mailbox")
@@ -756,11 +760,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_reply.add_argument("--subject", default=None, help="Optional subject override")
     p_reply.add_argument("--ref", dest="refs", action="append", default=[], help="Referenced file path (repeatable)")
     p_reply.add_argument("--no-ack-parent", action="store_true", help="Do not automatically ACK parent message")
-    p_reply.add_argument("--ack-required", action="store_true", help="Require recipient to ACK this reply")
+    p_reply.add_argument(
+        "--ack-required",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Require (--ack-required) or omit (--no-ack-required, default) recipient ACK on this reply",
+    )
     p_reply.add_argument("--priority", choices=PRIORITY_LEVELS, default="normal", help="Reply priority lane (urgent, normal, low; default: normal)")
     p_reply.add_argument("--coalesce-key", default=None, help="Optional key to coalesce duplicate unread reply wakes")
     p_reply.add_argument("--wake", action="store_true", help="Immediately trigger a pulse dispatch for reply recipient")
-    p_reply.add_argument("--allow-deferred", action="store_true", help="Treat BUSY_DEFERRED/AGENT_LOCK_HELD/LOW_PRIORITY_BATCH_WINDOW as exit 0 on --wake")
+    p_reply.add_argument(
+        "--allow-deferred",
+        action="store_true",
+        help="Treat DND_ACTIVE, BUSY_DEFERRED, AGENT_LOCK_HELD, LOW_PRIORITY_BATCH_WINDOW, and cross-OS skips (HOST_MISMATCH/SIDECAR_CONTEXT_REQUIRED/DSH_BRIDGE_UNAVAILABLE) as exit 0 on --wake",
+    )
     p_reply.add_argument("--json", action="store_true", help="Emit JSON output")
 
     p_ack = sub.add_parser("ack", parents=[common], help="Acknowledge an envelope and move it to done/")

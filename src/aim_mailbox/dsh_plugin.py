@@ -59,6 +59,17 @@ const ALLOWED_SUBCOMMANDS = new Set([
 ]);
 
 const MAX_WAKE_BODY_BYTES = 256 * 1024;
+const SAFE_AGENT_ID = /^[a-z0-9][a-z0-9_.-]{0,63}$/;
+
+function sanitizeAgentId(raw) {
+  let clean = String(raw || "").trim();
+  if (clean.startsWith("@")) clean = clean.slice(1);
+  clean = clean.toLowerCase();
+  if (!clean || clean.includes("..") || clean.endsWith(".") || !SAFE_AGENT_ID.test(clean)) {
+    return null;
+  }
+  return clean;
+}
 
 function normalizeWorkspaceKey(raw) {
   let text = String(raw || "").trim();
@@ -126,6 +137,7 @@ function stripFrontmatter(markdown) {
 }
 
 function resolveAgentIdForCwd(mailboxDir, sessionCwd, fallbackAgentId) {
+  const safeFallback = sanitizeAgentId(fallbackAgentId) || "default";
   const agentsFile = path.join(mailboxDir, "agents.json");
   const targetKey = tryRealpathKey(sessionCwd);
   if (targetKey && fs.existsSync(agentsFile)) {
@@ -133,23 +145,37 @@ function resolveAgentIdForCwd(mailboxDir, sessionCwd, fallbackAgentId) {
       const parsed = JSON.parse(fs.readFileSync(agentsFile, "utf8"));
       const agents = parsed && typeof parsed.agents === "object" ? parsed.agents : {};
       let fallbackMatch = null;
+      let sawInvalidCwdMatch = false;
       for (const [aid, cfg] of Object.entries(agents)) {
         if (!cfg || typeof cfg !== "object") continue;
         const cfgKey = tryRealpathKey(cfg.cwd || "");
         if (!cfgKey || cfgKey !== targetKey) continue;
-        if (String(cfg.driver || "") === "dsh-desktop") return aid;
-        if (fallbackMatch === null) fallbackMatch = aid;
+        const safeAid = sanitizeAgentId(aid);
+        if (!safeAid) {
+          sawInvalidCwdMatch = true;
+          continue;
+        }
+        if (String(cfg.driver || "") === "dsh-desktop") return safeAid;
+        if (fallbackMatch === null) fallbackMatch = safeAid;
       }
       if (fallbackMatch !== null) return fallbackMatch;
+      if (sawInvalidCwdMatch) return null;
+      const fbCfg = agents[safeFallback];
+      const fbCwdKey = fbCfg && typeof fbCfg === "object" ? tryRealpathKey(fbCfg.cwd || "") : "";
+      if (fbCwdKey && fbCwdKey !== targetKey) return null;
     } catch {
       // ignore transient read/JSON errors
     }
   }
-  return fallbackAgentId;
+  return safeFallback;
 }
 
 function scanUnreadSummary(mailboxDir, agentId) {
-  const unreadDir = path.join(mailboxDir, "boxes", agentId, "unread");
+  const safeId = sanitizeAgentId(agentId);
+  if (!safeId) return null;
+  const boxesRoot = path.resolve(mailboxDir, "boxes");
+  const unreadDir = path.resolve(boxesRoot, safeId, "unread");
+  if (!unreadDir.startsWith(boxesRoot + path.sep)) return null;
   if (!fs.existsSync(unreadDir)) return null;
   let entries;
   try {
@@ -298,7 +324,7 @@ export async function apply(ctx, config = {}) {
         (fs.existsSync(path.join(inferredDshHome, "skills")) ? inferredDshHome : path.join(os.homedir(), ".dsh"))
     )
   );
-  const defaultAgentId = String(config.agentId || "default").trim() || "default";
+  const defaultAgentId = sanitizeAgentId(config.agentId || "default") || "default";
   const pythonExe = String(
     config.pythonExe || (process.platform === "win32" ? "python.exe" : "python3")
   );

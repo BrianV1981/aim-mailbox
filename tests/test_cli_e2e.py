@@ -425,25 +425,61 @@ def test_zero_install_launcher_shims(tmp_path: Path) -> None:
 
 
 def test_no_hardcoded_host_paths_in_repo() -> None:
-    forbidden = re.compile(r"(/home/[a-zA-Z0-9_-]+|C:\\\\Users\\\\[a-zA-Z0-9_-]+|/mnt/c/Users/(?!<)[a-zA-Z0-9_-]+)")
-    scan_roots = [
-        REPO_ROOT / "src",
-        REPO_ROOT / "bin",
-        REPO_ROOT / "skills",
-        REPO_ROOT / "tests",
-        REPO_ROOT / "memory-wiki",
-        REPO_ROOT / "README.md",
-    ]
+    import hashlib
+
+    # Split literals so this file itself never matches raw git-grep patterns
+    posix_home_pat = "/" + "home/(?!<|\\.\\.\\.)[a-zA-Z0-9_-]+"
+    win_users_pat = "C:" + r"\\+" + "Users" + r"\\+" + "(?!<|%)[a-zA-Z0-9_-]+"
+    wsl_users_pat = "/mnt/[a-zA-Z]/" + "Users/(?!<)[a-zA-Z0-9_-]+"
+    personal_mail_pat = r"[A-Za-z0-9._%+-]+@" + r"gmail\.com"
+    forbidden = re.compile(f"({posix_home_pat}|{win_users_pat}|{wsl_users_pat}|{personal_mail_pat})")
+
+    blocked_token_sha256 = frozenset(
+        {
+            "4b423892acbca69f60468015068e6d64f63d51ab20a87d33234da1d3a213bd3f",
+            "80dae1dfc5c2ed26cc63c3d2ff9db38961a9d3ec46a4392ff268459d146beb73",
+            "24eedf0a7290e8a71e1d726a53e316e30eeb99096e8ae03325909b5ed2c52883",
+            "b79fafb507b743632970498f59e2571be5919bcfa3043b307a051ddf313d529d",
+            "e8ce7f3ce82e7995540d77a86c6643363f3ce2a431d55265fef01fa957eacae6",
+            "c042c37d9ec08c6b5c8e09376ea0404d8a081fd83e8dbe24aa7e7432a651f40e",
+        }
+    )
+
+    git_ls = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "ls-files"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if git_ls.returncode == 0 and git_ls.stdout.strip():
+        tracked_files = [REPO_ROOT / rel for rel in git_ls.stdout.splitlines() if rel.strip()]
+    else:
+        tracked_files = [
+            p
+            for p in REPO_ROOT.rglob("*")
+            if p.is_file()
+            and ".git" not in p.parts
+            and "workspace" not in p.parts
+            and "__pycache__" not in p.parts
+        ]
+
     offenders: list[str] = []
-    for item in scan_roots:
-        files = [item] if item.is_file() else [p for p in item.rglob("*") if p.is_file() and "__pycache__" not in p.parts]
-        for fpath in files:
-            if fpath.name == "test_cli_e2e.py":
-                continue
-            txt = fpath.read_text(encoding="utf-8", errors="ignore")
-            if forbidden.search(txt):
-                offenders.append(str(fpath.relative_to(REPO_ROOT)))
-    assert offenders == [], f"Hardcoded host user paths found in: {offenders}"
+    for fpath in tracked_files:
+        if not fpath.is_file():
+            continue
+        txt = fpath.read_text(encoding="utf-8", errors="ignore")
+        rel_name = str(fpath.relative_to(REPO_ROOT))
+        if forbidden.search(txt):
+            offenders.append(f"{rel_name} (path/email)")
+            continue
+        for tok in re.findall(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*", txt):
+            low = tok.lower()
+            candidates = {low, *low.split("-")}
+            if any(hashlib.sha256(c.encode("utf-8")).hexdigest() in blocked_token_sha256 for c in candidates if c):
+                offenders.append(f"{rel_name} (private-slug)")
+                break
+    assert offenders == [], f"Unredacted host paths, emails, or private slugs found in: {offenders}"
 
 
 def test_cli_inbox_filters_and_gc_e2e(tmp_path: Path) -> None:
@@ -1054,4 +1090,46 @@ def test_cli_dsh_install_hooks_and_wake_fail_closed_e2e(tmp_path: Path) -> None:
     assert "provider: deepseek-account" in after_txt
     assert not (desktop_prof / "aim-mailbox-plugin").exists()
     assert not (dsh_home / "skills" / "aim-mail").exists()
+
+
+def test_cli_reply_ack_required_boolean_optional_and_help_e2e(tmp_path: Path) -> None:
+    mb = str(tmp_path / "mb")
+    assert _run_cli("register", "lead", "--driver", "none", "--mailbox-dir", mb).returncode == 0
+    assert _run_cli("register", "worker", "--driver", "none", "--mailbox-dir", mb).returncode == 0
+
+    r_s1 = _run_cli(
+        "send", "--mailbox-dir", mb,
+        "--from", "lead", "--to", "worker",
+        "--body", "task 1", "--max-hops", "2", "--operator-approved", "--json",
+    )
+    assert r_s1.returncode == 0
+    m1_id = json.loads(r_s1.stdout)["id"]
+
+    # 1. Explicit --no-ack-required (documented in SKILL.md) MUST exit 0 and set ack_required=False
+    r_rep_no_ack = _run_cli(
+        "reply", "worker", m1_id,
+        "--body", "1. COMPLETED. 2. NEXT: DO NOT reply.",
+        "--no-ack-required", "--mailbox-dir", mb, "--json",
+    )
+    assert r_rep_no_ack.returncode == 0
+    rep1 = json.loads(r_rep_no_ack.stdout)
+    assert rep1["ack_required"] is False
+
+    # 2. Explicit --ack-required MUST exit 0 and set ack_required=True
+    r_rep_ack = _run_cli(
+        "reply", "lead", rep1["id"],
+        "--body", "follow-up requiring ack",
+        "--ack-required", "--mailbox-dir", mb, "--json",
+    )
+    assert r_rep_ack.returncode == 0
+    rep2 = json.loads(r_rep_ack.stdout)
+    assert rep2["ack_required"] is True
+
+    # 3. send --help and reply --help document DND_ACTIVE and cross-OS skips on --allow-deferred
+    send_help = _run_cli("send", "--help").stdout
+    reply_help = _run_cli("reply", "--help").stdout
+    for help_txt in (send_help, reply_help):
+        assert "DND_ACTIVE" in help_txt
+        assert "DSH_BRIDGE_UNAVAILABLE" in help_txt
+
 

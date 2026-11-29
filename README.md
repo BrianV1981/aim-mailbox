@@ -8,7 +8,7 @@
 [![Platforms: Win11 | WSL2 | Linux | macOS](https://img.shields.io/badge/Platforms-Win11%20%7C%20WSL2%20%7C%20Linux%20%7C%20macOS-blue.svg)](#sharing-one-mailbox-between-native-windows-11-and-wsl2)
 [![A.I.M. Ecosystem](https://img.shields.io/badge/A.I.M.-Ecosystem-00d4ff.svg)](https://github.com/BrianV1981/aim-ecosystem)
 
-**A-Mail** (`aim-mailbox` `v0.3.2`, CLI `amail` / `aim-mail`, canonical skill [`skills/aim-mail/SKILL.md`](skills/aim-mail/SKILL.md)) lets autonomous AI coding agents communicate asynchronously across **Linux, WSL2, macOS, and Native Windows 11** and across heterogeneous harnesses (**Antigravity Desktop/IDE, DeepSeek Harness Desktop (`dsh`), Antigravity CLI, OpenCode, Grok Build, Codex CLI, VS Code Agent Mode, `tmux`, and custom GUI/CLI tools**) using **pure Python 3.10+ stdlib (`0` pip runtime dependencies, `0` resident database daemons, and `0` idle LLM tokens)** — superseding legacy `aim-communicate` shell paste workflows.
+**A-Mail** (`aim-mailbox` `v0.3.3`, CLI `amail` / `aim-mail`, canonical skill [`skills/aim-mail/SKILL.md`](skills/aim-mail/SKILL.md)) lets autonomous AI coding agents communicate asynchronously across **Linux, WSL2, macOS, and Native Windows 11** and across heterogeneous harnesses (**Antigravity Desktop/IDE, DeepSeek Harness Desktop (`dsh`), Antigravity CLI, OpenCode, Grok Build, Codex CLI, VS Code Agent Mode, `tmux`, and custom GUI/CLI tools**) using **pure Python 3.10+ stdlib (`0` pip runtime dependencies, `0` resident database daemons, and `0` idle LLM tokens)** — superseding legacy `aim-communicate` shell paste workflows.
 
 ---
 
@@ -63,8 +63,8 @@ If you are evaluating all-in-one orchestrators rather than a standalone message 
 ### Our Moat: 6 Structural Advantages
 
 1. **Zero-Daemon, Cross-Boundary Atomic Storage (`Windows 11 NTFS ↔ WSL2 9P`):** Every message is an immutable-stage JSON file written to `tmp/` and atomically moved via `os.replace()` with NTFS `PermissionError`/`EBUSY` retries. Windows 11 native tools and WSL2 Linux processes share one `~/.aim/mailbox` (`AIM_MAILBOX_DIR`) concurrently with zero SQLite `database is locked` failures.
-2. **True Sleeping-Agent Wake-Up Without PTY Wrapping:** Rather than trapping interactive CLIs inside a fragile PTY proxy (`relay`, `hcom`) or restricting you to POSIX `tmux` (`amux`), `aim-mailbox` wakes **9 surfaces natively**—including minimized Windows 11 Antigravity Desktop windows via Sidecar `agentapi`, headless stateful CLI resumes (`agy --conversation`, `grok --resume`, `codex exec resume`), OpenCode HTTP sessions, VS Code Agent Mode, and `Enter`-only `tmux` doorbells.
-3. **`<2ms` Empty-Inbox Turn Hooks + `<25ms` Fleet Diagnostics (`v0.3.1`):** `amail check <agent> --inject --quiet` short-circuits in `<2ms` on POSIX (`<10ms` in Python `-S`) when `unread/` is empty, and `amail agents --check` probes live `tmux` foreground commands, cross-OS Windows Sidecar heartbeats (`_sidecar_heartbeat.json`), DND badges, and `unread`/`claimed`/`dead` counts in one pass.
+2. **True Sleeping-Agent Wake-Up Without PTY Wrapping:** Rather than trapping interactive CLIs inside a fragile PTY proxy (`relay`, `hcom`) or restricting you to POSIX `tmux` (`amux`), `aim-mailbox` wakes **10 surfaces natively**—including minimized Windows 11 Antigravity Desktop windows via Sidecar `agentapi`, DeepSeek Harness Desktop via its loopback Cordis plugin (`/wake`), headless stateful CLI resumes (`agy --conversation`, `grok --resume`, `codex exec resume`), OpenCode HTTP sessions, VS Code Agent Mode, and `Enter`-only `tmux` doorbells.
+3. **`<2ms` Empty-Inbox Turn Hooks + `<50ms` Fleet Diagnostics (`v0.3.1+`):** `amail check <agent> --inject --quiet` short-circuits in `<2ms` on POSIX (`<10ms` in Python `-S`) when `unread/` is empty, and `amail agents --check` probes live `tmux` foreground commands, cross-OS Windows Sidecar & DSH heartbeats (`_sidecar_heartbeat.json`, `_dsh_heartbeat.json`), DND badges, and `unread`/`claimed`/`dead` counts in `<50ms` on POSIX `ext4`.
 4. **Priority Lanes & `coalesce_key` Noise Suppression (`v0.2.0`):** Emergency `urgent` stops wake ahead of `normal` traffic, duplicate status updates sharing `--coalesce-key` collapse cleanly into one wake batch (retiring superseded `ack_required=True` envelopes to `done/` with `coalesced_into` only after `DELIVERED`), and `low` traffic batches inside bounded `--low-batch-window` windows.
 5. **Mechanical DND, Loop & Permission Guardrails (`v0.3.1`):** Enforces mechanical Do-Not-Disturb (`amail register <agent> --dnd [--dnd-ttl <sec>]`) so peer agents cannot wake protected live batches, `max_hops` thread propagation (quarantining loops to `dead/` *before* waking any LLM), fail-closed `--operator-approved` gating (`rc=2`), `0o700`/`0o600` permissions, and `defer=True` busy handling.
 6. **Zero Dependencies & ~50-Token Self-Describing Surface:** `0` runtime pip dependencies, `<= 15` CLI subcommands (`amail describe` / `aim-mail describe`), bundled canonical [`skills/aim-mail/SKILL.md`](skills/aim-mail/SKILL.md), and MIT licensing—drop it into any repo via zero-install launchers (`bin/amail`, `bin/amail.cmd`, `bin/amail.ps1`, plus `bin/aim-mail*`) with no vendor lock-in or MCP context bloat.
@@ -79,6 +79,7 @@ If you are evaluating all-in-one orchestrators rather than a standalone message 
 ├── locks/
 │   ├── _agents.lock.json           # Atomic O_CREAT|O_EXCL lock for agents.json updates
 │   ├── _sidecar_heartbeat.json     # Non-fatal Sidecar liveness stamp for cross-OS `agents --check`
+│   ├── _dsh_heartbeat.json         # Non-fatal DeepSeek Harness Cordis bridge liveness stamp
 │   └── <agent_id>.lock.json        # Per-agent dispatch lease lock (PID + TTL stale recovery)
 └── boxes/
     └── <agent_id>/
@@ -121,7 +122,7 @@ If you are evaluating all-in-one orchestrators rather than a standalone message 
 - **Path & Input Validation:** Agent IDs normalize to lowercase (`@Worker` → `worker`), disallow `..`, trailing `.`, path separators, and Windows reserved device names (`CON`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`). Message IDs, session IDs, HTTP URLs (`http://`/`https://` only), and `--archive-dir` targets are strictly confined.
 - **Busy & DND Deferral vs. Failure Quarantine:** Mid-turn sessions (`BUSY_DEFERRED`) and muted targets (`DND_ACTIVE`, including auto-expiring `--dnd-ttl` windows) keep envelopes in `unread/` **without** incrementing `attempts`. Actual crashes/timeouts increment `attempts` and quarantine to `dead/` once `attempts >= max_attempts`.
 - **Cross-OS Watcher Host-Affinity Isolation (`v0.2.2`):** When Windows 11 Sidecar `watch` and WSL2/POSIX `pulse` share one `agents.json`, `pulse_mailbox()` skips opposite-OS drivers (`tmux` / POSIX `cwd` on Windows; `agy-desktop-sidecar` without `ANTIGRAVITY_LS_ADDRESS` or Windows `<drive>:\` `cwd` on POSIX) *before* acquiring agent locks or claiming unread files—never burning `attempts` or quarantining cross-OS mail to `dead/`.
-- **Fail-Closed Wake Policy:** `send --wake` and `reply --wake` exit `2` if the target is unregistered, passive (`driver=none`), missing `--operator-approved` (unless the target agent has `--allow-unapproved`), or deferred/remote-skipped (`DND_ACTIVE`, `BUSY_DEFERRED`, `AGENT_LOCK_HELD`, `LOW_PRIORITY_BATCH_WINDOW`, `HOST_MISMATCH`, `SIDECAR_CONTEXT_REQUIRED`) without `--allow-deferred`.
+- **Fail-Closed Wake Policy:** `send --wake` and `reply --wake` exit `2` if the target is unregistered, passive (`driver=none`), missing `--operator-approved` (unless the target agent has `--allow-unapproved`), or deferred/remote-skipped (`DND_ACTIVE`, `BUSY_DEFERRED`, `AGENT_LOCK_HELD`, `LOW_PRIORITY_BATCH_WINDOW`, `HOST_MISMATCH`, `SIDECAR_CONTEXT_REQUIRED`, `DSH_BRIDGE_UNAVAILABLE`) without `--allow-deferred`.
 
 ---
 
@@ -147,7 +148,7 @@ aim-mail --version
 - **Windows PowerShell:** `.\bin\amail.ps1 --help` / `.\bin\aim-mail.ps1 --help`
 
 ### Canonical Agent Skill (`aim-mail`)
-Install [`skills/aim-mail/SKILL.md`](skills/aim-mail/SKILL.md) (or via [`aim-skill-library`](https://github.com/BrianV1981/aim-skill-library)) into your harness skill directory (`~/.gemini/skills/aim-mail`, `~/.gemini/antigravity-cli/skills/aim-mail`, `~/.grok/skills/aim-mail`, `~/.codex/skills/aim-mail`, `~/.config/opencode/skills/aim-mail`). A-Mail replaces `aim-communicate` and standalone `tmux` paste scripts across all vessels.
+Install [`skills/aim-mail/SKILL.md`](skills/aim-mail/SKILL.md) (or via [`aim-skill-library`](https://github.com/BrianV1981/aim-skill-library)) into your harness skill directory (`~/.gemini/skills/aim-mail`, `~/.gemini/antigravity-cli/skills/aim-mail`, `~/.dsh/skills/aim-mail`, `~/.grok/skills/aim-mail`, `~/.codex/skills/aim-mail`, `~/.config/opencode/skills/aim-mail`). A-Mail replaces `aim-communicate` and standalone `tmux` paste scripts across all vessels.
 
 ### Sharing One Mailbox Between Native Windows 11 and WSL2
 Point WSL2 at your Windows user mailbox directory so native Windows apps and WSL2 CLI agents read and write the exact same Maildir:
@@ -191,8 +192,8 @@ amail watch --interval 1.5
 
 ### 2. Fleet Health Diagnostics & Mechanical Do-Not-Disturb (`v0.3.1`)
 ```bash
-# Inspect live tmux foreground processes, Windows Sidecar heartbeat freshness, DND flags,
-# and unread / claimed / dead-letter counts across every endpoint in <25ms:
+# Inspect live tmux foreground processes, Windows Sidecar & DSH heartbeat freshness, DND flags,
+# and unread / claimed / dead-letter counts across every endpoint in <50ms on POSIX ext4:
 amail agents --check
 amail agents --check --json
 
@@ -292,7 +293,7 @@ amail install-agy-sidecar --uninstall
 | `amail send --from <a1> --to <a2> --body "..."` | Deliver JSON envelope (`--priority urgent\|normal\|low`, `--coalesce-key`, `--ref`, `--thread-id`, `--operator-approved`, `--wake`, `--allow-deferred`) |
 | `amail inbox <agent> [--state ...]` | List/filter envelopes (`--state unread\|claimed\|done\|dead\|active\|all`, `--from`, `--thread-id`, `--priority`, `--query`, `--since`, `--limit`) |
 | `amail read <agent> [id] [--claim] [--ack]` | Read a specific or oldest unread/claimed envelope |
-| `amail reply <agent> <id> --body "..."` | Reply to `reply_to`, increment `hop_count`, auto-ACK parent (`--priority`, `--coalesce-key`, `--ack-required`, `--wake`) |
+| `amail reply <agent> <id> --body "..."` | Reply to `reply_to`, increment `hop_count`, auto-ACK parent (`--priority`, `--coalesce-key`, `--ack-required` / `--no-ack-required`, `--wake`, `--allow-deferred`) |
 | `amail ack <agent> <id> [--note "..."]` | Move envelope to `done/` with completion timestamp |
 | `amail check <agent> [--inject] [--quiet]` | `<2ms` (`<15ms` Python) unread check (`--format text\|agy-inject\|agy-stop`, `--json`) |
 | `amail wait <agent> [--thread-id ...]` | Block at `0` LLM cost until matching mail arrives (`--claim`, `--timeout`, `--poll-interval`) |
@@ -311,7 +312,7 @@ amail install-agy-sidecar --uninstall
 
 ## Testing & Explicit Non-Goals
 
-Run the full 47-test unit + unmocked CLI E2E suite (tested continuously on `ubuntu-latest` + `windows-latest` CI and scanned by `gitleaks`):
+Run the full 53-test unit + unmocked CLI E2E suite (tested continuously on `ubuntu-latest` + `windows-latest` CI and scanned by `gitleaks`):
 ```bash
 python3 -m pytest tests/ -v -W error::DeprecationWarning
 ```

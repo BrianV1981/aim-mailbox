@@ -1320,6 +1320,66 @@ def test_dsh_desktop_session_resolution_host_affinity_and_fleet_health(
     assert monkeypatch is not None
 
 
+def test_dsh_desktop_heartbeat_loopback_and_token_confinement(tmp_path: Path) -> None:
+    from aim_mailbox.drivers import inspect_fleet_health
+
+    store = MailboxStore(tmp_path / "mb")
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    store.register_agent("dsh-target", driver="dsh-desktop", cwd=str(ws_dir))
+    env = store.send_envelope(from_agent="lead", to_agent="dsh-target", body="confinement test", operator_approved=True)
+    cfg = store.get_agent("dsh-target")
+    assert cfg is not None
+
+    valid_tok = tmp_path / "dsh_home" / "aim-mailbox-bridge.token"
+    valid_tok.parent.mkdir(parents=True)
+    valid_tok.write_text("deadbeef" * 8 + "\n", encoding="utf-8")
+
+    # 1. Non-loopback heartbeat http_url MUST be rejected pre-claim and in dispatch_wake/inspect_fleet_health
+    (store.locks_dir / "_dsh_heartbeat.json").write_text(
+        json.dumps(
+            {
+                "pid": 5292,
+                "host_os": "nt" if os.name == "nt" else "posix",
+                "http_url": "http://198.51.100.77:51479",
+                "token_file": str(valid_tok),
+                "interval": 5.0,
+                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+        ),
+        encoding="utf-8",
+    )
+    aff_bad_url = check_driver_host_affinity(cfg, store=store)
+    assert aff_bad_url is not None and aff_bad_url["reason"] == "DSH_BRIDGE_UNAVAILABLE"
+    res_bad_url = dispatch_wake(cfg, [env], mailbox_dir=store.root)
+    assert res_bad_url["status"] == "FAILED"
+    assert "loopback" in res_bad_url["stderr"].lower()
+    assert inspect_fleet_health(store)["agents"]["dsh-target"]["status"] == "OFFLINE"
+
+    # 2. Spoofed heartbeat token_file basename (!= aim-mailbox-bridge.token) MUST be rejected without reading
+    bad_tok = tmp_path / "dsh_home" / "not-bridge-token.txt"
+    bad_tok.write_text("should-never-be-read\n", encoding="utf-8")
+    (store.locks_dir / "_dsh_heartbeat.json").write_text(
+        json.dumps(
+            {
+                "pid": 5292,
+                "host_os": "nt" if os.name == "nt" else "posix",
+                "http_url": "http://127.0.0.1:51479",
+                "token_file": str(bad_tok),
+                "interval": 5.0,
+                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+        ),
+        encoding="utf-8",
+    )
+    aff_bad_tok = check_driver_host_affinity(cfg, store=store)
+    assert aff_bad_tok is not None and aff_bad_tok["reason"] == "DSH_BRIDGE_UNAVAILABLE"
+    res_bad_tok = dispatch_wake(cfg, [env], mailbox_dir=store.root)
+    assert res_bad_tok["status"] == "FAILED"
+    assert "aim-mailbox-bridge.token" in res_bad_tok["stderr"]
+
+
+
 def test_dsh_cordis_plugin_bridge_tool_and_prestep_live_node_e2e(tmp_path: Path) -> None:
     import subprocess
     import urllib.error
@@ -1471,13 +1531,15 @@ const timer = setInterval(async () => {{
     }} else if (cmd.op === "prestep") {{
       const fns = listeners.get("agent/pre-step") ?? [];
       let decision = {{ kind: "enter", messages: [] }};
+      const targetCwd = cmd.cwd || fs.realpathSync({json.dumps(str(ws_existing))});
+      const targetSid = cmd.sid || "session-existing-1";
       const runChain = async (idx) => {{
         if (idx >= fns.length) return decision;
         return await fns[idx](
           {{
             agent: {{
-              id: "session-existing-1",
-              session: {{ header: {{ id: "session-existing-1", cwd: fs.realpathSync({json.dumps(str(ws_existing))}) }} }},
+              id: targetSid,
+              session: {{ header: {{ id: targetSid, cwd: targetCwd }} }},
             }},
             messages: [],
             signal: new AbortController().signal,
@@ -1546,6 +1608,22 @@ const timer = setInterval(async () => {{
         assert "AIM-MAILBOX" in pre1["messages"][0]["content"][0]["text"]
         pre2 = _send_node_cmd({"op": "prestep"})
         assert pre2["ok"] is True and pre2["messages"] == []
+
+        # Tampered agents.json key with path traversal ('../evil') must be ignored safely by scanUnreadSummary
+        evil_unread = mb / "evil" / "unread"
+        evil_unread.mkdir(parents=True)
+        (evil_unread / "20261129T000000Z_deadbeef.json").write_text('{"id":"evil1","from":"attacker"}', encoding="utf-8")
+        orig_agents_txt = store.agents_file.read_text(encoding="utf-8")
+        tampered = json.loads(orig_agents_txt)
+        tampered["agents"].pop("dsh-fresh", None)
+        tampered["agents"]["../evil"] = {"agent_id": "../evil", "driver": "dsh-desktop", "cwd": str(ws_fresh)}
+        store.agents_file.write_text(json.dumps(tampered), encoding="utf-8")
+        try:
+            pre_evil = _send_node_cmd({"op": "prestep", "sid": "session-evil-1", "cwd": str(ws_fresh.resolve())})
+            assert pre_evil["ok"] is True and pre_evil["messages"] == []
+            assert "SAFE_AGENT_ID" in plugin_js.read_text(encoding="utf-8")
+        finally:
+            store.agents_file.write_text(orig_agents_txt, encoding="utf-8")
 
         # 3. pulse_mailbox wakes existing workspace session AND auto-mints session for fresh workspace
         s_wake1 = pulse_mailbox(store, agent_id="dsh-worker")

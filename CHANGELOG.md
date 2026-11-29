@@ -2,6 +2,13 @@
 
 All notable changes to `aim-mailbox` are documented in this file.
 
+## [0.3.3] - 2026-11-28
+
+### Fixed & Hardened
+- **`amail reply --no-ack-required` Flag Parity & `--allow-deferred` Help (`#24`, `MAIL-013`):** Switched `reply` `--ack-required` to `argparse.BooleanOptionalAction` (`default=False`) so both `--ack-required` and `--no-ack-required` succeed (`rc=0`), updated `send` and `reply` `--allow-deferred` help strings (`DND_ACTIVE`, `HOST_MISMATCH`, `SIDECAR_CONTEXT_REQUIRED`, `DSH_BRIDGE_UNAVAILABLE`), aligned `amail agents --check` latency claims in `README.md` to `<50ms` on POSIX `ext4`, and synced `skills/aim-mail/SKILL.md` (`~/.dsh/skills/aim-mail` + fail-closed wake codes).
+- **`dsh-desktop` Heartbeat & `agentId` Confinement (`#24`):** Restricted `_dsh_heartbeat.json` `http_url` in `src/aim_mailbox/drivers.py` strictly to loopback authorities (`127.0.0.1`, `localhost`, `[::1]`) and required `token_file` basename `== "aim-mailbox-bridge.token"` (non-symlink, no `..`), and added `SAFE_AGENT_ID` + `boxes/` path confinement to `resolveAgentIdForCwd()` and `scanUnreadSummary()` in `src/aim_mailbox/dsh_plugin.py`.
+- **Full Tracked-Repo Redaction Gate (`#24`, `MAIL-012`):** Redacted host-specific paths, personal emails, and private workspace slugs from `HANDOFF.md` and `memory-wiki/`, expanded `test_no_hardcoded_host_paths_in_repo` across all `git ls-files` tracked files, and added a CI redaction check in `.github/workflows/ci.yml`.
+
 ## [0.3.2] - 2026-11-28
 
 ### Added

@@ -52,6 +52,18 @@ jobs:
           amail --help
           aim-mail --help
 
+      - name: Verify public repo path & email redaction
+        if: runner.os == 'Linux'
+        run: |
+          python -c '
+          import pathlib, re, subprocess, sys
+          pat = re.compile(r"(/home/(?!<|\.\.\.)[a-zA-Z0-9_-]+|C:\\+Users\\+(?!<|%)[a-zA-Z0-9_-]+|/mnt/[a-zA-Z]/Users/(?!<)[a-zA-Z0-9_-]+|[A-Za-z0-9._%+-]+@gmail\.com)")
+          files = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          bad = [f for f in files if pathlib.Path(f).is_file() and pat.search(pathlib.Path(f).read_text(encoding="utf-8", errors="ignore"))]
+          if bad:
+              sys.exit(f"Redaction failure in tracked files: {bad}")
+          '
+
       - name: Run Pytest Suite
         run: |
           python -m pytest tests/ -v -W error::DeprecationWarning

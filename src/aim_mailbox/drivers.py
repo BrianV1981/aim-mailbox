@@ -158,22 +158,69 @@ def _is_windows_drive_path(raw: str) -> bool:
 def _translate_local_bridge_path(raw_path: str) -> str:
     """Translate Windows `<drive>:\\...` <-> WSL2 `/mnt/<drive>/...` paths without instantiating `pathlib.Path`."""
     text = (raw_path or "").strip()
-    if not text or os.path.isfile(text):
+    if not text or os.path.isfile(text) or os.path.islink(text):
         return text
     if os.name != "nt":
         m_win = re.match(r"^([A-Za-z]):[\\/](.*)$", text)
         if m_win:
             cand = f"/mnt/{m_win.group(1).lower()}/{m_win.group(2).replace(chr(92), '/')}"
-            if os.path.isfile(cand):
+            if os.path.isfile(cand) or os.path.islink(cand):
                 return cand
     else:
         m_wsl = re.match(r"^/mnt/([A-Za-z])(?:/(.*))?$", text.replace("\\", "/"))
         if m_wsl:
             rest = (m_wsl.group(2) or "").replace("/", "\\")
             cand = f"{m_wsl.group(1).upper()}:\\{rest}"
-            if os.path.isfile(cand):
+            if os.path.isfile(cand) or os.path.islink(cand):
                 return cand
     return text
+
+
+_IPV4_LOOPBACK_RE = re.compile(r"^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$")
+
+
+def _is_loopback_http_url(raw_url: str) -> bool:
+    """Return True iff `raw_url` is an http(s) URL bound strictly to a loopback authority with an explicit port."""
+    text = (raw_url or "").strip()
+    if not text:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(text)
+        port = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https") or port is None or port <= 0:
+        return False
+    if parsed.username or parsed.password:
+        return False
+    host = (parsed.hostname or "").strip().lower()
+    return host in ("localhost", "::1") or bool(_IPV4_LOOPBACK_RE.match(host))
+
+
+def _validate_dsh_heartbeat_confinement(dsh_hb: dict[str, Any] | None) -> tuple[bool, str]:
+    """Validate that a `_dsh_heartbeat.json` payload points strictly to loopback and `aim-mailbox-bridge.token`."""
+    if not dsh_hb:
+        return False, "DeepSeek Harness heartbeat is missing."
+    raw_url = str(dsh_hb.get("http_url") or "").strip()
+    if not _is_loopback_http_url(raw_url):
+        return (
+            False,
+            f"DeepSeek Harness heartbeat http_url {raw_url!r} must target a loopback authority (127.0.0.1, localhost, or [::1]).",
+        )
+    tok_raw = str(dsh_hb.get("token_file") or "").strip()
+    tok_norm = tok_raw.replace("\\", "/")
+    if not tok_raw or ".." in tok_norm.split("/") or os.path.basename(tok_norm) != "aim-mailbox-bridge.token":
+        return (
+            False,
+            f"DeepSeek Harness heartbeat token_file {tok_raw!r} must have confined basename 'aim-mailbox-bridge.token'.",
+        )
+    tok_local = _translate_local_bridge_path(tok_raw)
+    if os.path.islink(tok_raw) or os.path.islink(tok_local):
+        return (
+            False,
+            f"DeepSeek Harness heartbeat token_file {tok_raw!r} ('aim-mailbox-bridge.token') must not be a symlink.",
+        )
+    return True, ""
 
 
 def check_driver_host_affinity(
@@ -211,6 +258,12 @@ def check_driver_host_affinity(
                         "(open DeepSeek Harness Desktop and run `amail install-hooks --harness dsh`)"
                     ),
                 }
+            ok_hb, hb_err = _validate_dsh_heartbeat_confinement(dsh_hb)
+            if not ok_hb:
+                return {
+                    "reason": "DSH_BRIDGE_UNAVAILABLE",
+                    "detail": hb_err,
+                }
             hb_os = str(dsh_hb.get("host_os") or "")
             if raw_cwd and _is_pure_posix_path(raw_cwd) and hb_os == "nt":
                 return {
@@ -223,7 +276,8 @@ def check_driver_host_affinity(
                     "detail": f"cwd {raw_cwd!r} is a Windows path while DeepSeek Harness bridge runs on POSIX",
                 }
             tok_raw = str(dsh_hb.get("token_file") or "").strip()
-            if tok_raw and not os.path.isfile(_translate_local_bridge_path(tok_raw)):
+            tok_local = _translate_local_bridge_path(tok_raw)
+            if tok_raw and (not os.path.isfile(tok_local) or os.path.islink(tok_local)):
                 return {
                     "reason": "HOST_MISMATCH",
                     "detail": f"DeepSeek Harness bridge token file {tok_raw!r} is inaccessible from this host",
@@ -755,17 +809,27 @@ def _dispatch_wake_inner(
                 out_dsh_dry["resolved_session_id"] = target_sid
             return out_dsh_dry
 
-        if not explicit_url and (not dsh_hb or not dsh_hb.get("fresh") or not raw_base_url):
-            return {
-                "status": "FAILED",
-                "driver": driver,
-                "returncode": 1,
-                "stderr": (
-                    "DeepSeek Harness bridge heartbeat is missing or stale. "
-                    "Install with `amail install-hooks --harness dsh` and ensure DeepSeek Harness Desktop is open."
-                ),
-                "delivered_at": utc_iso(),
-            }
+        if not explicit_url:
+            if not dsh_hb or not dsh_hb.get("fresh") or not raw_base_url:
+                return {
+                    "status": "FAILED",
+                    "driver": driver,
+                    "returncode": 1,
+                    "stderr": (
+                        "DeepSeek Harness bridge heartbeat is missing or stale. "
+                        "Install with `amail install-hooks --harness dsh` and ensure DeepSeek Harness Desktop is open."
+                    ),
+                    "delivered_at": utc_iso(),
+                }
+            ok_hb, hb_err = _validate_dsh_heartbeat_confinement(dsh_hb)
+            if not ok_hb:
+                return {
+                    "status": "FAILED",
+                    "driver": driver,
+                    "returncode": 1,
+                    "stderr": hb_err,
+                    "delivered_at": utc_iso(),
+                }
         if not session_id and not cwd:
             return {
                 "status": "FAILED",
@@ -777,16 +841,16 @@ def _dispatch_wake_inner(
 
         base_url = validate_http_url(raw_base_url)
         headers_dsh = {"Content-Type": "application/json"}
-        tok_raw = str((dsh_hb or {}).get("token_file") or "").strip()
+        tok_raw = str((dsh_hb or {}).get("token_file") or "").strip() if not explicit_url else ""
         if tok_raw:
             tok_local = _translate_local_bridge_path(tok_raw)
-            if not os.path.isfile(tok_local):
+            if not os.path.isfile(tok_local) or os.path.islink(tok_local):
                 return {
                     "status": "FAILED",
                     "driver": driver,
                     "command": [f"{base_url}/wake"],
                     "returncode": 1,
-                    "stderr": f"DeepSeek Harness bridge token file {tok_raw!r} not found.",
+                    "stderr": f"DeepSeek Harness bridge token file {tok_raw!r} not found or unsafe.",
                     "delivered_at": utc_iso(),
                 }
             with open(tok_local, "r", encoding="utf-8") as fh_tok:
@@ -1521,14 +1585,19 @@ def inspect_fleet_health(
                 target_needs_nt = bool(raw_cwd and _is_windows_drive_path(raw_cwd))
                 target_needs_posix = bool(raw_cwd and _is_pure_posix_path(raw_cwd))
                 hb_os = str((dsh_hb or {}).get("host_os") or "")
+                hb_confined, hb_conf_err = _validate_dsh_heartbeat_confinement(dsh_hb) if dsh_hb else (False, "")
                 hb_matches_target = bool(
                     dsh_hb
+                    and hb_confined
                     and (not target_needs_nt or hb_os == "nt")
                     and (not target_needs_posix or hb_os != "nt")
                 )
                 if hb_matches_target and dsh_hb and dsh_hb.get("fresh"):
                     presence = "ONLINE"
                     detail = f"dsh pid={dsh_hb.get('pid')} host={hb_os} ({dsh_hb.get('age_seconds')}s ago)"
+                elif dsh_hb and not hb_confined:
+                    presence = "OFFLINE"
+                    detail = hb_conf_err
                 elif hb_matches_target and dsh_hb:
                     presence = "OFFLINE"
                     detail = f"dsh plugin heartbeat stale ({dsh_hb.get('age_seconds')}s ago)"
