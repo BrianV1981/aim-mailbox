@@ -8,7 +8,7 @@ Starting in `v0.3.0` (`aim-joshua#181`, `aim-mailbox#19`, `aim-skill-library#35`
 ## 1. Why `aim-mail` (`amail`) Supplants `aim-communicate`
 1. **One Mental Model, One Verb, One Skill:** Agents previously saw `aim-communicate` in skill manifests and `aim-mail` on `PATH`. Standardizing on **A-Mail** (`amail` / `aim-mail` CLI + `aim-mail` skill) eliminates split-brain naming across `AGENTS.md` (`§8c`), `FLEET_ORCHESTRATION.md` (`§4`), and harness packs.
 2. **Eliminating Shell Paste Bypass Risks:** Legacy standalone `tmux` paste wrappers bypassed Maildir receipts, `max_hops` quarantine, fail-closed `--operator-approved` checks, and Windows 11 Desktop Sidecar routing. Routing POSIX `tmux` panes exclusively through `amail`'s built-in `--driver tmux` (`=session:` exact anchoring + `Enter`-only 1-line doorbell) enforces every guardrail uniformly in Python.
-3. **Universal Cross-OS Interoperability:** WSL2 `tmux` terminals, native Windows 11 Antigravity Desktop sessions (even while minimized), headless `agy` / `grok` / `codex` CLIs, OpenCode HTTP servers, and VS Code Agent Mode all speak the exact same `amail send / inbox / read / reply / ack / check / wait` lifecycle.
+3. **Universal Cross-OS Interoperability:** WSL2 `tmux` terminals, native Windows 11 Antigravity Desktop sessions (even while minimized), DeepSeek Harness Desktop (`dsh-desktop` `aim_mail` tool), OpenAI Codex Desktop (`codex-desktop` `mcp__aim_mail__aim_mail` stdio MCP + `aim-skill-library` `vessels/codex-desktop`), headless `agy` / `grok` / `codex` CLIs, OpenCode HTTP servers, and VS Code Agent Mode all speak the exact same `amail send / inbox / read / reply / ack / check / wait` lifecycle (installable from PyPI via `pip install aim-mailbox`).
 
 ---
 
