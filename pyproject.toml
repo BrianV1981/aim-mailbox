@@ -37,6 +37,8 @@ aim-mail = "aim_mailbox.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/BrianV1981/aim-mailbox"
+Repository = "https://github.com/BrianV1981/aim-mailbox"
+Changelog = "https://github.com/BrianV1981/aim-mailbox/blob/main/CHANGELOG.md"
 Ecosystem = "https://github.com/BrianV1981/aim-ecosystem"
 Issues = "https://github.com/BrianV1981/aim-mailbox/issues"
 

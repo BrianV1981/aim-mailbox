@@ -44,6 +44,22 @@ def test_parser_and_version_parity() -> None:
     assert m is not None
     assert ver_file == m.group(1) == aim_mailbox.__version__
 
+    changelog_txt = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert f"## [{ver_file}]" in changelog_txt
+
+    release_yml = REPO_ROOT / ".github" / "workflows" / "release.yml"
+    assert release_yml.is_file()
+    rel_txt = release_yml.read_text(encoding="utf-8")
+    for token in (
+        "- 'v*'",
+        "python -m build",
+        "python -m twine check dist/*",
+        "pypa/gh-action-pypi-publish@release/v1",
+        "name: pypi",
+        "id-token: write",
+    ):
+        assert token in rel_txt
+
 
 def test_unmocked_cli_end_to_end_workflow(tmp_path: Path) -> None:
     mb = str(tmp_path / "mb")
