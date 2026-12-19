@@ -107,6 +107,37 @@ def validate_http_url(raw: str) -> str:
     return cleaned
 
 
+def validate_webhook_url(raw: str) -> str:
+    """Validate a full webhook URL (preserving trailing slash and query/path exactly)."""
+    if not isinstance(raw, str):
+        raise MailboxError("Webhook URL must be a non-empty string.")
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) > 4096 or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in cleaned):
+        raise MailboxError(f"Invalid webhook URL {raw!r}: expected a single http:// or https:// URL.")
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise MailboxError(f"Invalid webhook URL {raw!r}: expected http:// or https:// with host.")
+    return cleaned
+
+
+def validate_webhook_key(raw: str) -> str:
+    """Validate/normalize a Grok Bot routine webhook bearer key (empty string clears it)."""
+    if not isinstance(raw, str):
+        raise MailboxError("Webhook key must be a string.")
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    if cleaned.lower() == "bearer":
+        raise MailboxError("Invalid webhook key: missing token after 'Bearer '.")
+    if cleaned.lower().startswith("bearer "):
+        cleaned = cleaned[7:].strip()
+    if not cleaned:
+        raise MailboxError("Invalid webhook key: missing token after 'Bearer '.")
+    if len(cleaned) > 4096 or any(ord(ch) < 33 or ord(ch) == 127 for ch in cleaned):
+        raise MailboxError("Invalid webhook key: must be 1-4096 printable non-whitespace characters.")
+    return cleaned
+
+
 def validate_priority(raw: str | None) -> str:
     """Validate envelope priority lane (urgent, normal, low)."""
     if raw is None:
@@ -482,6 +513,7 @@ class MailboxStore:
         clear_session_id: bool = False,
         tmux_session: str | None = None,
         http_url: str | None = None,
+        webhook_key: str | None = None,
         command: list[str] | None = None,
         binary: str | None = None,
         summary_db: str | None = None,
@@ -524,7 +556,16 @@ class MailboxStore:
             if tmux_session is not None:
                 entry["tmux_session"] = tmux_session
             if http_url is not None:
-                entry["http_url"] = validate_http_url(http_url)
+                if str(entry.get("driver") or "").strip() == "grokbot-webhook":
+                    entry["http_url"] = validate_webhook_url(http_url)
+                else:
+                    entry["http_url"] = validate_http_url(http_url)
+            if webhook_key is not None:
+                clean_webhook_key = validate_webhook_key(webhook_key)
+                if clean_webhook_key:
+                    entry["webhook_key"] = clean_webhook_key
+                else:
+                    entry.pop("webhook_key", None)
             if command is not None:
                 entry["command"] = list(command)
             if binary is not None:

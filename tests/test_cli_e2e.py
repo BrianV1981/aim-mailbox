@@ -5,7 +5,10 @@ import os
 import re
 import subprocess
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
 import aim_mailbox
 from aim_mailbox.cli import COMMAND_HANDLERS, build_parser
@@ -1215,6 +1218,96 @@ def test_cli_codex_install_hooks_mcp_config_and_auto_cwd_e2e(tmp_path: Path) -> 
     assert "mcp_stdio.py" not in after_toml
     assert 'model = "gpt-5.6-luna"' in after_toml
     assert "[mcp_servers.search_lancedb]" in after_toml
+
+
+def test_grokbot_webhook_cli_register_send_wake_and_redaction(tmp_path: Path) -> None:
+    recorded: list[dict[str, Any]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8")
+            recorded.append(
+                {
+                    "path": self.path,
+                    "auth": self.headers.get("Authorization"),
+                    "body": json.loads(raw),
+                }
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"ok": True}).encode("utf-8"))
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        mb = str(tmp_path / "mb")
+        webhook_url = f"http://127.0.0.1:{port}/hook/routine-cli/"
+        r_reg = _run_cli(
+            "register",
+            "grok-bot",
+            "--driver",
+            "grokbot-webhook",
+            "--http-url",
+            webhook_url,
+            "--webhook-key",
+            "Bearer cli-token-123",
+            "--mailbox-dir",
+            mb,
+            "--json",
+        )
+        assert r_reg.returncode == 0, r_reg.stderr
+        reg_data = json.loads(r_reg.stdout)
+        assert reg_data["driver"] == "grokbot-webhook"
+        assert reg_data["webhook_key"] == "***"
+        assert reg_data["http_url"] == webhook_url
+
+        r_agents = _run_cli("agents", "--mailbox-dir", mb, "--json")
+        assert r_agents.returncode == 0
+        assert json.loads(r_agents.stdout)["agents"]["grok-bot"]["webhook_key"] == "***"
+
+        stored = json.loads((Path(mb) / "agents.json").read_text(encoding="utf-8"))
+        assert stored["agents"]["grok-bot"]["webhook_key"] == "cli-token-123"
+
+        r_send = _run_cli(
+            "send",
+            "--from",
+            "lead",
+            "--to",
+            "grok-bot",
+            "--subject",
+            "Wake up",
+            "--body",
+            "process the batch",
+            "--operator-approved",
+            "--wake",
+            "--mailbox-dir",
+            mb,
+            "--json",
+        )
+        assert r_send.returncode == 0, r_send.stderr
+        sent = json.loads(r_send.stdout)
+        assert len(recorded) == 1
+        assert recorded[0]["path"] == "/hook/routine-cli/"
+        assert recorded[0]["auth"] == "Bearer cli-token-123"
+        assert recorded[0]["body"]["agent_id"] == "grok-bot"
+        assert recorded[0]["body"]["message_ids"] == [sent["id"]]
+        assert recorded[0]["body"]["envelopes"][0]["body"] == "process the batch"
+
+        r_inbox = _run_cli("inbox", "grok-bot", "--state", "claimed", "--mailbox-dir", mb, "--json")
+        assert r_inbox.returncode == 0
+        claimed = json.loads(r_inbox.stdout)
+        assert len(claimed["messages"]) == 1
+        assert claimed["messages"][0]["delivery"]["status"] == "DELIVERED"
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 

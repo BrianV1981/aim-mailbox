@@ -19,6 +19,8 @@ from aim_mailbox.store import (
     validate_http_url,
     validate_message_id,
     validate_session_id,
+    validate_webhook_key,
+    validate_webhook_url,
 )
 
 
@@ -385,6 +387,36 @@ def test_session_id_and_http_url_validation(tmp_path: Path) -> None:
             store.register_agent("w2", driver="opencode-http", http_url=bad_url)
 
     assert validate_http_url("http://127.0.0.1:4096/") == "http://127.0.0.1:4096"
+
+
+def test_webhook_url_and_key_validation_and_preservation(tmp_path: Path) -> None:
+    assert validate_webhook_url("https://example.test/hook/routine-1/") == "https://example.test/hook/routine-1/"
+    for bad_url in ("", "file:///etc/passwd", "ftp://example.test/hook", "http://", "https://example.test/hook with space"):
+        with pytest.raises(MailboxError):
+            validate_webhook_url(bad_url)
+
+    assert validate_webhook_key("  Bearer abc-123  ") == "abc-123"
+    assert validate_webhook_key("raw_token.456") == "raw_token.456"
+    assert validate_webhook_key("") == ""
+    for bad_key in ("Bearer ", "bad key", "tok\nnewline"):
+        with pytest.raises(MailboxError):
+            validate_webhook_key(bad_key)
+
+    store = MailboxStore(tmp_path / "mailbox")
+    with pytest.raises(MailboxError):
+        store.register_agent("gb-bad", driver="grokbot-webhook", http_url="file:///etc/passwd")
+    saved = store.register_agent(
+        "gb",
+        driver="grokbot-webhook",
+        http_url="https://example.test/hook/routine-1/",
+        webhook_key="Bearer tok-1",
+    )
+    assert saved["http_url"] == "https://example.test/hook/routine-1/"
+    assert saved["webhook_key"] == "tok-1"
+
+    cleared = store.register_agent("gb", webhook_key="")
+    assert "webhook_key" not in cleared
+    assert cleared["http_url"] == "https://example.test/hook/routine-1/"
 
 
 def test_inbox_filters_and_gc_retention_safety(tmp_path: Path) -> None:

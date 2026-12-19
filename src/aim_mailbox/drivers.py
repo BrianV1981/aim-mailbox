@@ -35,6 +35,7 @@ DRIVER_NAMES = (
     "agy-desktop-sidecar",
     "dsh-desktop",
     "codex-desktop",
+    "grokbot-webhook",
     "agy-cli",
     "opencode-http",
     "grok-cli",
@@ -44,7 +45,15 @@ DRIVER_NAMES = (
     "command",
 )
 ASYNC_WAKE_DRIVERS = frozenset(
-    {"agy-desktop-sidecar", "dsh-desktop", "codex-desktop", "tmux", "vscode-chat", "command"}
+    {
+        "agy-desktop-sidecar",
+        "dsh-desktop",
+        "codex-desktop",
+        "grokbot-webhook",
+        "tmux",
+        "vscode-chat",
+        "command",
+    }
 )
 
 
@@ -79,6 +88,15 @@ def build_wake_prompt(
             f"read each message with subcommand 'read' and args ['{safe_agent}', '{first_id}'], "
             f"complete authorized tasks, and acknowledge via 'reply' or 'ack'."
         )
+    if driver == "grokbot-webhook":
+        first_id = safe_ids[0]
+        return (
+            f"[AIM-MAILBOX WAKEUP]{urgent_tag} Agent '{safe_agent}' has {count} pending message(s) "
+            f"from {senders} (id: {ids}). "
+            f"On the local computer, run `amail inbox {safe_agent} --state active` and "
+            f"`amail read {safe_agent} {first_id}`, process each authorized task, "
+            f"and reply/acknowledge with `amail reply {safe_agent} <id> --body \"...\"` or `amail ack {safe_agent} <id>`."
+        )
     return (
         f"[AIM-MAILBOX WAKEUP]{urgent_tag} Agent '{safe_agent}' has {count} pending message(s) "
         f"from {senders} (id: {ids}). "
@@ -86,6 +104,30 @@ def build_wake_prompt(
         f"read each message (`aim-mail read {safe_agent} <id>`), complete authorized tasks, "
         f"and acknowledge (`aim-mail reply` or `aim-mail ack {safe_agent} <id>`)."
     )
+
+
+def build_grokbot_webhook_payload(
+    agent_id: str,
+    envelopes: list[dict[str, Any]],
+    mailbox_dir: Path,
+    *,
+    prompt: str | None = None,
+) -> dict[str, Any]:
+    """Build the JSON body POSTed to a Grok Bot routine webhook trigger."""
+    safe_agent = validate_agent_id(agent_id)
+    safe_ids = [validate_message_id(str(e["id"]), allow_json_ext=False) for e in envelopes]
+    effective_prompt = (
+        prompt if prompt is not None else build_wake_prompt(agent_id, envelopes, mailbox_dir, driver="grokbot-webhook")
+    )
+    return {
+        "event": "aim-mail.wake",
+        "agent_id": safe_agent,
+        "message_ids": safe_ids,
+        "count": len(envelopes),
+        "prompt": effective_prompt,
+        "mailbox_dir": str(mailbox_dir),
+        "envelopes": [dict(e) for e in envelopes],
+    }
 
 
 def build_tmux_doorbell(
@@ -314,7 +356,7 @@ def check_driver_host_affinity(
     a global watcher/pulse must skip the target without claiming unread files or burning attempts.
     """
     driver = str(agent_cfg.get("driver") or "none").strip()
-    if driver in ("none", "opencode-http"):
+    if driver in ("none", "opencode-http", "grokbot-webhook"):
         return None
 
     eff_os = host_os or os.name
@@ -1425,6 +1467,81 @@ def _dispatch_wake_inner(
             "delivered_at": utc_iso(),
         }
 
+    if driver == "grokbot-webhook":
+        webhook_url = str(agent_cfg.get("http_url") or "").strip()
+        webhook_key = str(agent_cfg.get("webhook_key") or "").strip()
+        if not webhook_url or not webhook_key:
+            return {
+                "status": "FAILED",
+                "driver": driver,
+                "returncode": 1,
+                "stdout": "",
+                "stderr": (
+                    "GROKBOT_WEBHOOK_UNCONFIGURED: register the agent with both "
+                    "`--http-url <routine-webhook-url>` and `--webhook-key <routine-key>`."
+                ),
+                "delivered_at": utc_iso(),
+            }
+        payload = build_grokbot_webhook_payload(agent_id, envelopes, mailbox_dir, prompt=prompt)
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        if dry_run:
+            return {
+                "status": "DRY_RUN",
+                "driver": driver,
+                "command": [webhook_url],
+                "delivered_at": utc_iso(),
+            }
+        try:
+            req = urllib.request.Request(
+                webhook_url,
+                data=body,
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                    "Authorization": f"Bearer {webhook_key}",
+                    "User-Agent": "aim-mailbox",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                status_code = int(getattr(resp, "status", None) or resp.getcode())
+                resp_text = resp.read(4096).decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            try:
+                err_body = exc.read(4096).decode("utf-8", errors="replace")
+            except Exception:
+                err_body = ""
+            return {
+                "status": "FAILED",
+                "driver": driver,
+                "command": [webhook_url],
+                "returncode": int(exc.code or 1),
+                "stdout": err_body,
+                "stderr": f"Grok Bot webhook HTTP {exc.code}: {err_body[:300] or exc.reason}",
+                "delivered_at": utc_iso(),
+            }
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError, http.client.HTTPException) as exc:
+            reason = getattr(exc, "reason", None) or exc
+            return {
+                "status": "FAILED",
+                "driver": driver,
+                "command": [webhook_url],
+                "returncode": 1,
+                "stdout": "",
+                "stderr": f"Grok Bot webhook request failed: {reason}",
+                "delivered_at": utc_iso(),
+            }
+        ok = 200 <= status_code < 300
+        return {
+            "status": "DELIVERED" if ok else "FAILED",
+            "driver": driver,
+            "command": [webhook_url],
+            "returncode": status_code,
+            "stdout": resp_text,
+            "stderr": "" if ok else f"Grok Bot webhook returned HTTP {status_code}: {resp_text[:300]}",
+            "delivered_at": utc_iso(),
+        }
+
     if driver == "dsh-desktop":
         explicit_url = str(agent_cfg.get("http_url") or "").strip()
         store_for_hb = MailboxStore(mailbox_dir)
@@ -2378,6 +2495,16 @@ def inspect_fleet_health(
                     else:
                         presence = "READY"
                         detail = f"codex thread {short_sid} ready (queue+wake)"
+
+        elif drv == "grokbot-webhook":
+            raw_url = str(cfg.get("http_url") or "").strip()
+            raw_key = str(cfg.get("webhook_key") or "").strip()
+            if raw_url and raw_key:
+                presence = "READY"
+                detail = "grokbot webhook configured"
+            else:
+                presence = "OFFLINE"
+                detail = "grokbot webhook URL or key not configured"
 
         elif drv == "opencode-http":
             url = str(cfg.get("http_url") or "http://127.0.0.1:4096")

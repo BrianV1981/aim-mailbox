@@ -2,6 +2,11 @@
 
 All notable changes to `aim-mailbox` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Grok Bot Routine Webhook Wake Driver (`grokbot-webhook`, `#28`):** Added `driver="grokbot-webhook"` (`src/aim_mailbox/drivers.py`) so `amail` / `aim-mail` can wake a Grok Bot cloud agent through its official routine Webhook trigger (`POST <routine-webhook-url>` with `Authorization: Bearer <key>`; HTTP `2xx` = `DELIVERED`, non-`2xx`/network error fails closed). Added `--webhook-key` registration (`MailboxStore.register_agent()`, bearer prefix normalization, redacted `***` in CLI JSON output), webhook URL/key validation preserving trailing slashes, async wake semantics (`ASYNC_WAKE_DRIVERS`, envelope stays `claimed/` pending `ack`/`reply`), host-agnostic dispatch across Windows 11 + WSL2/Linux/macOS, read-only `READY`/`OFFLINE` health reporting in `amail agents --check` (never POSTs during health probes), `GROKBOT_WEBHOOK_UNCONFIGURED` fail-closed errors, README/SKILL/wiki docs, and local mock HTTP server unit + unmocked CLI E2E tests (`64` tests).
+
 ## [0.3.5] - 2026-11-29
 
 ### Added

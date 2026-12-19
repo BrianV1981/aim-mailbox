@@ -16,6 +16,7 @@ While [Maildir & Dispatcher Architecture](maildir-and-dispatcher-architecture.md
 | **OpenCode Desktop + CLI** | `opencode-http` | Win11, WSL2, macOS, Linux | `POST http://127.0.0.1:4096/session/<id>/message` | **No** |
 | **VS Code (`v1.145+`)** | `vscode-chat` | Win11, macOS, Linux | `code chat -m agent -r` | **No** |
 | **Grok Build (`grok`)** | `grok-cli` | Win11, WSL2, macOS, Linux | Named ID in `~/.grok/sessions` via `grok --resume <id> -p` | **No** (`0` idle RAM) |
+| **Grok Bot (cloud agent)** | `grokbot-webhook` | Win11, WSL2, macOS, Linux | `POST <routine-webhook-url>` JSON wake payload (`agent_id`, `message_ids`, `prompt`, `envelopes`) with `Authorization: Bearer <key>`; HTTP `2xx` = `DELIVERED` + local-computer execution for `amail inbox/reply/ack` | **No** (`0` idle RAM, headless) |
 | **Codex CLI (`codex`)** | `codex-cli` | Win11, WSL2, macOS, Linux | `codex exec resume <id> <prompt>` (or `codex exec <prompt>`) | **No** |
 | **Live Interactive TUI (`tmux`)** | `tmux` | WSL2, Linux, macOS *(+ Win11 via `wsl.exe --exec tmux`)* | `tmux` session name + 1-line `paste-buffer` + `Enter` (`/mnt/<drive>/...` doorbell path translation from Win11) | **No** |
 | **Closed Desktop GUIs / Custom Hooks** (`Cursor`, `Windsurf`, `Codex` Store GUI) | `command` | Win11, Linux Desktop | Custom JSON argv template (`--command-json`, e.g., Lars + Win32 UIA) | **Yes** *(optional)* |
@@ -71,6 +72,12 @@ While [Maildir & Dispatcher Architecture](maildir-and-dispatcher-architecture.md
   ```powershell
   grok --resume <session-id> --cwd <project_dir> --no-auto-update --output-format json -p "Check aim-mail inbox"
   ```
+
+### F2. Grok Bot Cloud Agent (`grokbot-webhook` — `#28`, `0.3.6` unreleased)
+- **Architecture (verified from Grok Bot desktop app `1.13.1` Electron bundle + `docs.grok.com/grok-bot/*`):** Grok Bot Bots execute on a persistent **cloud computer** (browser, filesystem, terminal) while the Electron desktop app (`Win11`, `macOS`, `Linux`; `~/.grokbot`, `%USERPROFILE%\.grokbot`) is a client. The desktop app's `grokbot://app/v1/prompt?id=<bot-id>&text=<msg>` deep link only **prefills** the composer (one-time confirm dialog; not sent until user presses Send), so it is **not** a headless wake driver.
+- **Official Programmatic Wake (Routine Webhook Trigger):** Grok Bot routines support a **Webhook** trigger (`Routine → Webhook`: URL, key, `Authorization: Bearer <key>` header). `driver="grokbot-webhook"` POSTs `{"event": "aim-mail.wake", "agent_id", "message_ids", "count", "prompt", "mailbox_dir", "envelopes"}` to `--http-url` with `--webhook-key` (stored in `agents.json` `0600`, redacted `***` in CLI JSON). HTTP `2xx` = `DELIVERED` (async: envelope stays `claimed/` pending `reply`/`ack`); non-`2xx` or network error = `FAILED` (fail closed, attempts increment). Host-agnostic on Windows 11, WSL2, Linux, macOS; `amail agents --check` reports `READY` without POSTing (health checks never start routine runs).
+- **Bot → Local A-Mail (`amail` CLI):** Enable **Settings → Computer → Execution on this computer** (`Ask every time` or `Always allow`) with the desktop app open; the app's `local-exec-daemon` lets the cloud Bot run `amail inbox <agent> --state active`, `amail read`, `amail reply`, and `amail ack` on the local Windows 11 or WSL machine. A routine instruction can direct the Bot to process the posted webhook envelope and reply via `amail` (requires `amail` on local `PATH`; `bin/amail.cmd`/`bin/amail.ps1` on Windows, `~/.local/bin/amail` on WSL/Linux).
+- **Alternative (Bot-side MCP / Email):** Grok Bot supports MCP stdio on its *cloud* computer and remote Streamable HTTP MCP servers; a remote HTTP MCP bridge to `aim-mailbox` is out-of-scope for the zero-daemon design. The Bot's own `mail.grokbot.com` address + email routine trigger is another optional path.
 
 ### G. OpenAI Codex Desktop (`codex-desktop` + `install-hooks --harness codex` — `v0.3.5`, `#26`) & Codex CLI (`codex-cli`)
 - **Headless CLI (`codex-cli`):** Runs `codex exec resume --json <id> <prompt>` (or `codex exec --json --add-dir <mailbox> <prompt>`).

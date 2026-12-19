@@ -40,6 +40,13 @@ def _emit(payload: Any, as_json: bool, human_lines: list[str] | None = None) -> 
             print(ln)
 
 
+def _redact_agent_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    out = dict(entry)
+    if out.get("webhook_key"):
+        out["webhook_key"] = "***"
+    return out
+
+
 def cmd_register(args: argparse.Namespace) -> int:
     import json
     from .store import MailboxError
@@ -69,6 +76,7 @@ def cmd_register(args: argparse.Namespace) -> int:
         clear_session_id=args.clear_session_id,
         tmux_session=args.tmux_session,
         http_url=args.http_url,
+        webhook_key=args.webhook_key,
         command=cmd_list,
         binary=args.binary,
         summary_db=args.summary_db,
@@ -80,7 +88,7 @@ def cmd_register(args: argparse.Namespace) -> int:
     )
     dnd_tag = " [DND]" if entry.get("dnd") else ""
     _emit(
-        entry,
+        _redact_agent_entry(entry),
         args.json,
         [f"[OK] Registered agent '{entry['agent_id']}' (driver={entry.get('driver')}){dnd_tag}."],
     )
@@ -123,7 +131,7 @@ def cmd_agents(args: argparse.Namespace) -> int:
 
     agents = store.load_agents()
     if args.json:
-        _emit({"agents": agents}, True)
+        _emit({"agents": {aid: _redact_agent_entry(cfg) for aid, cfg in agents.items()}}, True)
         return 0
     if not agents:
         print("No registered agents.")
@@ -694,7 +702,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_reg.add_argument("--session-id", default=None, help="Optional pinned conversation/session UUID (omit to auto-resolve from --cwd on Antigravity)")
     p_reg.add_argument("--clear-session-id", action="store_true", help="Clear pinned session_id so Antigravity drivers follow latest session in --cwd")
     p_reg.add_argument("--tmux-session", default=None, help="Target tmux session name (tmux driver)")
-    p_reg.add_argument("--http-url", default=None, help="Base HTTP URL (opencode-http driver)")
+    p_reg.add_argument(
+        "--http-url",
+        default=None,
+        help="HTTP URL (opencode-http base URL, dsh-desktop bridge URL, or grokbot-webhook routine webhook URL)",
+    )
+    p_reg.add_argument(
+        "--webhook-key",
+        default=None,
+        help="Grok Bot routine webhook bearer key/token for grokbot-webhook (empty string clears; redacted in CLI output)",
+    )
     p_reg.add_argument("--binary", default=None, help="Optional explicit harness binary path")
     p_reg.add_argument("--summary-db", default=None, help="Optional explicit Antigravity conversation_summaries.db path")
     p_reg.add_argument("--command-json", default=None, help="JSON list of command args for 'command' driver")

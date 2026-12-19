@@ -55,8 +55,12 @@ amail register codex --driver codex-desktop --cwd "C:\Projects\codex-workspace" 
 # POSIX / WSL2 tmux pane (exact =session: targeting + Enter-only 1-line doorbell):
 amail register aim-connect --driver tmux --tmux-session aim-connect --cwd ~/aim-connect
 
-# OpenCode HTTP / Grok Build / Codex CLI / VS Code:
+# OpenCode HTTP / Grok Bot Webhook / Grok Build / Codex CLI / VS Code:
 amail register backend-dev --driver opencode-http --http-url http://127.0.0.1:4096
+# Grok Bot cloud agent (copy URL + key from the routine's Webhook section; enable
+# Settings -> Computer -> Execution on this computer so the Bot can run `amail` locally):
+amail register grok-bot --driver grokbot-webhook \
+  --http-url "<routine-webhook-url>" --webhook-key "<routine-key>"
 amail register grok-audit --driver grok-cli --cwd ~/aim-agents/aim-auditor
 amail register codex-dev --driver codex-cli --cwd ~/aim-codex
 amail register ide-agent --driver vscode-chat --cwd ~/my-project

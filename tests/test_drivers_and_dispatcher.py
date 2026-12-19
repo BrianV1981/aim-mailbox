@@ -22,6 +22,7 @@ from aim_mailbox.drivers import (
     build_wake_prompt,
     check_driver_host_affinity,
     dispatch_wake,
+    inspect_fleet_health,
     install_agy_sidecar,
     is_agy_session_idle,
     resolve_latest_agy_session,
@@ -335,6 +336,177 @@ def test_opencode_http_default_username_captures_http_error_and_persists_session
         # Session created before failing /message POST must be persisted to avoid orphan leaks on retry
         saved = store.get_agent("oc-err")
         assert saved is not None and saved["session_id"] == "ses_keep_99"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_grokbot_webhook_driver_posts_envelope_with_bearer_key_and_dry_run_skips_network(tmp_path: Path) -> None:
+    recorded: list[dict[str, Any]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8")
+            recorded.append(
+                {
+                    "path": self.path,
+                    "auth": self.headers.get("Authorization"),
+                    "content_type": self.headers.get("Content-Type"),
+                    "body": json.loads(raw),
+                }
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"accepted": True}).encode("utf-8"))
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        store = MailboxStore(tmp_path / "mailbox")
+        webhook_url = f"http://127.0.0.1:{port}/hook/routine-1/"
+        store.register_agent(
+            "grok-bot",
+            driver="grokbot-webhook",
+            http_url=webhook_url,
+            webhook_key="Bearer secret-token-xyz",
+        )
+        sent = store.send_envelope(
+            from_agent="lead",
+            to_agent="grok-bot",
+            subject="Process inbox",
+            body="handle this envelope",
+            operator_approved=True,
+        )
+
+        dry_summary = pulse_mailbox(store, dry_run=True)
+        assert len(dry_summary["dispatched"]) == 1
+        assert dry_summary["dispatched"][0]["result"]["status"] == "DRY_RUN"
+        assert dry_summary["dispatched"][0]["result"]["command"] == [webhook_url]
+        assert recorded == []
+
+        summary = pulse_mailbox(store)
+        assert len(summary["dispatched"]) == 1
+        result = summary["dispatched"][0]["result"]
+        assert result["status"] == "DELIVERED"
+        assert result["returncode"] == 200
+        assert result["driver"] == "grokbot-webhook"
+        assert len(recorded) == 1
+        req = recorded[0]
+        assert req["path"] == "/hook/routine-1/"
+        assert req["auth"] == "Bearer secret-token-xyz"
+        assert req["content_type"] == "application/json"
+        assert req["body"]["event"] == "aim-mail.wake"
+        assert req["body"]["agent_id"] == "grok-bot"
+        assert req["body"]["message_ids"] == [sent["id"]]
+        assert req["body"]["envelopes"][0]["body"] == "handle this envelope"
+        assert sent["id"] in req["body"]["prompt"]
+        assert "amail inbox grok-bot --state active" in req["body"]["prompt"]
+
+        claimed = store.list_inbox("grok-bot", state="claimed")
+        assert len(claimed) == 1
+        assert claimed[0]["id"] == sent["id"]
+        assert claimed[0]["delivery"]["driver"] == "grokbot-webhook"
+        assert claimed[0]["delivery"]["status"] == "DELIVERED"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_grokbot_webhook_driver_fails_closed_on_http_error(tmp_path: Path) -> None:
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"error": "bad routine key"}).encode("utf-8"))
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        store = MailboxStore(tmp_path / "mailbox")
+        store.register_agent(
+            "grok-bot",
+            driver="grokbot-webhook",
+            http_url=f"http://127.0.0.1:{port}/hook",
+            webhook_key="wrong",
+        )
+        store.send_envelope(from_agent="lead", to_agent="grok-bot", body="retry me", operator_approved=True)
+
+        summary = pulse_mailbox(store)
+        assert len(summary["failed"]) == 1
+        assert "HTTP 401" in summary["failed"][0]["error"]
+        assert "bad routine key" in summary["failed"][0]["error"]
+        unread = store.list_inbox("grok-bot", state="unread")
+        assert len(unread) == 1
+        assert unread[0]["attempts"] == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_grokbot_webhook_driver_requires_url_and_key_configuration(tmp_path: Path) -> None:
+    store = MailboxStore(tmp_path / "mailbox")
+    store.register_agent("grok-bot", driver="grokbot-webhook", http_url="http://127.0.0.1:9/hook")
+    store.send_envelope(from_agent="lead", to_agent="grok-bot", body="needs key", operator_approved=True)
+
+    summary = pulse_mailbox(store)
+    assert len(summary["failed"]) == 1
+    assert "GROKBOT_WEBHOOK_UNCONFIGURED" in summary["failed"][0]["error"]
+    unread = store.list_inbox("grok-bot", state="unread")
+    assert len(unread) == 1
+    assert unread[0]["attempts"] == 1
+
+
+def test_grokbot_webhook_health_reports_ready_without_posting(tmp_path: Path) -> None:
+    calls = 0
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            nonlocal calls
+            calls += 1
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        store = MailboxStore(tmp_path / "mailbox")
+        store.register_agent(
+            "grok-bot",
+            driver="grokbot-webhook",
+            http_url=f"http://127.0.0.1:{port}/hook",
+            webhook_key="tok-health",
+        )
+        store.register_agent("grok-bot-nokey", driver="grokbot-webhook", http_url=f"http://127.0.0.1:{port}/hook")
+        store.register_agent("grok-bot-empty", driver="grokbot-webhook")
+
+        report = inspect_fleet_health(store)
+        assert calls == 0
+        assert report["agents"]["grok-bot"]["status"] == "READY"
+        assert report["agents"]["grok-bot"]["detail"] == "grokbot webhook configured"
+        assert report["agents"]["grok-bot-nokey"]["status"] == "OFFLINE"
+        assert report["agents"]["grok-bot-empty"]["status"] == "OFFLINE"
+        assert report["summary"]["ready"] == 1
+        assert report["summary"]["offline"] == 2
     finally:
         server.shutdown()
         server.server_close()

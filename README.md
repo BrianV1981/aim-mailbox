@@ -32,7 +32,7 @@ Many comparisons lump thin **inter-agent message buses** together with full **co
 
 | Tool / Protocol | License / Pricing | Storage & Runtime | Wake / Delivery Mechanism | Win11 NTFS ↔ WSL2 `9P` Safe? | Cross-Harness? | Where It Excels & Honest Tradeoff vs. `aim-mailbox` |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`aim-mailbox` — A-Mail (`amail` / `aim-mail`)** | **MIT (Free, OSS)** | **Pure-stdlib atomic JSON Maildir (`0` deps, `0` daemons)** | **11 native wake drivers + `<2ms` `check --inject` hooks** | **Yes** (`os.replace` + NTFS retries) | **Yes** (`agy`, `dsh`, Codex Desktop/CLI, OpenCode, Grok, VS Code, `tmux`, custom) | **Zero-daemon cross-OS durability, minimized Win11 Desktop Sidecar / DSH Cordis / Codex Desktop wakes, `--dnd` & `max_hops` gates.** *Tradeoff:* single-host/shared-FS only (no built-in cloud/MQTT network relay). |
+| **`aim-mailbox` — A-Mail (`amail` / `aim-mail`)** | **MIT (Free, OSS)** | **Pure-stdlib atomic JSON Maildir (`0` deps, `0` daemons)** | **12 native wake drivers + `<2ms` `check --inject` hooks** | **Yes** (`os.replace` + NTFS retries) | **Yes** (`agy`, `dsh`, Codex Desktop/CLI, Grok Bot webhook, Grok Build, OpenCode, VS Code, `tmux`, custom) | **Zero-daemon cross-OS durability, minimized Win11 Desktop Sidecar / DSH Cordis / Codex Desktop wakes, Grok Bot routine webhooks, `--dnd` & `max_hops` gates.** *Tradeoff:* single-host/shared-FS only (no built-in cloud/MQTT network relay). |
 | **[`aannoo/hcom`](https://github.com/aannoo/hcom)** | MIT (OSS) | Rust CLI + TUI + local SQLite + optional **MQTT relay** | Wraps CLI launch (`hcom claude`, `hcom agy`) + lifecycle hooks | **No** (SQLite WAL over `9P`) | **Yes** (`14` CLIs) | **Strongest terminal UX & reactive chains:** live TUI, `hcom events --idle` triggers, and cross-device MQTT relay. *Tradeoff:* requires `hcom <cli>` wrapper + SQLite; cannot wake minimized Antigravity Desktop Sidecars. |
 | **[`mcp_agent_mail_rust`](https://github.com/Dicklesworthstone/mcp_agent_mail_rust)** *(rewrote `mcp_agent_mail`)* | **Non-OSI** (MIT + OpenAI/Anthropic rider) | Rust HTTP MCP server (`:8765`) + SQLite + Tantivy + Git archive | Client MCP polling (`fetch_inbox`), `am robot` CLI, pre-commit hook | **No** (SQLite WAL + server) | MCP clients | **Richest audit archive & TUI:** 16-screen TUI, `/mail/` Web UI, advisory file leases, `build_slots`. *Tradeoff:* **47 MCP tools + 25 resources** add heavy prompt/schema overhead; resident server; non-OSI license rider. |
 | **[`AgentWorkforce/relay`](https://github.com/AgentWorkforce/relay)** | Apache-2.0 (+ Paid Desktop/Cloud) | Node 22+ / Rust + *Relaycast* daemon/cloud + *Relayfile* VFS | Auto-join workspaces, channels, DMs, threads & TypeScript *Flows* | Cloud / Daemon | **Yes** (CLIs) | **Best multi-developer team channels** + *Relayfile* webhook-to-filesystem projection. *Tradeoff:* heavier multi-service daemon/cloud stack vs. a zero-install stdlib CLI. |
@@ -63,7 +63,7 @@ If you are evaluating all-in-one orchestrators rather than a standalone message 
 ### Our Moat: 6 Structural Advantages
 
 1. **Zero-Daemon, Cross-Boundary Atomic Storage (`Windows 11 NTFS ↔ WSL2 9P`):** Every message is an immutable-stage JSON file written to `tmp/` and atomically moved via `os.replace()` with NTFS `PermissionError`/`EBUSY` retries. Windows 11 native tools and WSL2 Linux processes share one `~/.aim/mailbox` (`AIM_MAILBOX_DIR`) concurrently with zero SQLite `database is locked` failures.
-2. **True Sleeping-Agent Wake-Up Without PTY Wrapping:** Rather than trapping interactive CLIs inside a fragile PTY proxy (`relay`, `hcom`) or restricting you to POSIX `tmux` (`amux`), `aim-mailbox` wakes **11 surfaces natively**—including minimized Windows 11 Antigravity Desktop windows via Sidecar `agentapi`, DeepSeek Harness Desktop via its loopback Cordis plugin (`/wake`), OpenAI Codex Desktop via `codex queue` + `codex://threads/wake/<uuid>`, headless stateful CLI resumes (`agy --conversation`, `grok --resume`, `codex exec resume`), OpenCode HTTP sessions, VS Code Agent Mode, and `Enter`-only `tmux` doorbells.
+2. **True Sleeping-Agent Wake-Up Without PTY Wrapping:** Rather than trapping interactive CLIs inside a fragile PTY proxy (`relay`, `hcom`) or restricting you to POSIX `tmux` (`amux`), `aim-mailbox` wakes **12 surfaces natively**—including minimized Windows 11 Antigravity Desktop windows via Sidecar `agentapi`, DeepSeek Harness Desktop via its loopback Cordis plugin (`/wake`), OpenAI Codex Desktop via `codex queue` + `codex://threads/wake/<uuid>`, Grok Bot cloud agents via official routine webhooks (`grokbot-webhook`), headless stateful CLI resumes (`agy --conversation`, `grok --resume`, `codex exec resume`), OpenCode HTTP sessions, VS Code Agent Mode, and `Enter`-only `tmux` doorbells.
 3. **`<2ms` Empty-Inbox Turn Hooks + `<50ms` Fleet Diagnostics (`v0.3.1+`):** `amail check <agent> --inject --quiet` short-circuits in `<2ms` on POSIX (`<10ms` in Python `-S`) when `unread/` is empty, and `amail agents --check` probes live `tmux` foreground commands, cross-OS Windows Sidecar & DSH heartbeats (`_sidecar_heartbeat.json`, `_dsh_heartbeat.json`), DND badges, and `unread`/`claimed`/`dead` counts in `<50ms` on POSIX `ext4`.
 4. **Priority Lanes & `coalesce_key` Noise Suppression (`v0.2.0`):** Emergency `urgent` stops wake ahead of `normal` traffic, duplicate status updates sharing `--coalesce-key` collapse cleanly into one wake batch (retiring superseded `ack_required=True` envelopes to `done/` with `coalesced_into` only after `DELIVERED`), and `low` traffic batches inside bounded `--low-batch-window` windows.
 5. **Mechanical DND, Loop & Permission Guardrails (`v0.3.1`):** Enforces mechanical Do-Not-Disturb (`amail register <agent> --dnd [--dnd-ttl <sec>]`) so peer agents cannot wake protected live batches, `max_hops` thread propagation (quarantining loops to `dead/` *before* waking any LLM), fail-closed `--operator-approved` gating (`rc=2`), `0o700`/`0o600` permissions, and `defer=True` busy handling.
@@ -269,6 +269,7 @@ amail install-hooks --harness agy --agent aim-auditor --uninstall
 | `agy-cli` | **Antigravity CLI (`agy`)** (Win11, WSL2, macOS, Linux) | Auto-resolves the latest top-level `conversation_id` for `--cwd` (or uses explicit `--session-id`), checks read-only `conversation_summaries.db` (`CASCADE_RUN_STATUS_IDLE`) + `presence/<uuid>.lock`, and wakes `agy --conversation <uuid> --output-format json -p <prompt>` (`--dangerously-skip-permissions` is opt-in via `--allow-skip-permissions`). |
 | `opencode-http` | **OpenCode Desktop + CLI** (`opencode serve`) | Sends `POST <http_url>/session/<id>/message` using OpenCode `parts` schema (auto-creating and persisting a session via `POST /session` if unset). |
 | `grok-cli` | **Grok Build (`grok`)** (Win11, WSL2, macOS, Linux) | Wakes `grok --no-auto-update --output-format json [--resume <id>] [--cwd <dir>] -p <prompt>`. |
+| `grokbot-webhook` | **Grok Bot cloud agent** (Win11, WSL2, macOS, Linux) | `POST`s a JSON wake payload (`event`, `agent_id`, `message_ids`, `prompt`, `envelopes`) to a Grok Bot routine Webhook URL with `Authorization: Bearer <key>`; HTTP `2xx` = `DELIVERED`, non-`2xx`/network error fails closed. Pair with Grok Bot's **Execution on local computer** setting so the cloud Bot runs `amail inbox` / `reply` / `ack` on local Windows 11 or WSL. |
 | `codex-cli` | **OpenAI Codex CLI** (`codex`) (Win11, WSL2, macOS, Linux) | Wakes `codex exec resume --json <id> <prompt>` (or `codex exec --json --add-dir <mailbox> <prompt>` on first run, auto-saving `thread_id`). |
 | `vscode-chat` | **VS Code (`v1.145+`)** (Win11, macOS, Linux) | Injects into Agent Mode via `code chat -m agent -r <prompt>`. |
 | `tmux` | **Live Interactive TUI** (WSL2, Linux, macOS; bridged from Win11 via `wsl.exe`) | Uses exact `=<session>` / `=<session>:` targeting (bridging automatically via `wsl.exe --exec tmux` + `/mnt/<drive>/...` doorbell paths when invoked from Windows 11), pastes a 1-line doorbell via `set-buffer --` + `paste-buffer`, submits with **`Enter` only** (never `Escape`), and verifies delivery via `capture-pane`. |
@@ -283,13 +284,25 @@ amail install-agy-sidecar
 amail install-agy-sidecar --uninstall
 ```
 
+### Waking a Grok Bot Cloud Agent (`grokbot-webhook`)
+Grok Bot Bots execute on a cloud computer; its official programmatic wake surface is a **routine Webhook trigger** (`POST <routine-webhook-url>` with `Authorization: Bearer <key>` returning HTTP `200`). Configure the integration once:
+1. Install the Grok Bot desktop app, sign in, and ask a Bot to create a routine triggered by a **Webhook** (copy its URL and key/Authorization header from **Routine → Webhook**).
+2. Enable **Settings → Computer → Execution on this computer** (`Ask every time` or `Always allow`) and keep the desktop app open so the cloud Bot can execute `amail` locally on Windows 11 or WSL (`amail` on `PATH`).
+3. Register the agent in aim-mail:
+```bash
+amail register grok-bot --driver grokbot-webhook \
+  --http-url "<routine-webhook-url>" --webhook-key "<routine-key>"
+amail send --from lead --to grok-bot --body "Review the batch" --operator-approved --wake
+```
+`amail agents --check` reports `READY` for a configured webhook without sending a request (so health checks never spend Grok Bot usage). The `webhook_key` is stored in `agents.json` (`0600`) and redacted (`***`) from CLI JSON output. Note: the desktop deep link `grokbot://app/v1/prompt?...` only prefills the composer and does not send, so `grokbot-webhook` is the headless wake path.
+
 ---
 
 ## CLI Reference (15 Subcommands — `amail` / `aim-mail`)
 
 | Command | Purpose |
 | :--- | :--- |
-| `amail register <agent> [...]` | Register, update, or `--unregister` an agent, wake driver, `--dnd` / `--no-dnd` (`--dnd-ttl`, `--dnd-reason`), `--allow-unapproved`, and `--allow-skip-permissions` |
+| `amail register <agent> [...]` | Register, update, or `--unregister` an agent, wake driver, `--dnd` / `--no-dnd` (`--dnd-ttl`, `--dnd-reason`), `--http-url` / `--webhook-key` (`grokbot-webhook`), `--allow-unapproved`, and `--allow-skip-permissions` |
 | `amail agents [--check] [--json]` | List registered logical agents, or pass `--check` to probe live `tmux`/Sidecar presence, DND state, and `unread`/`claimed`/`dead` counts |
 | `amail send --from <a1> --to <a2> --body "..."` | Deliver JSON envelope (`--priority urgent\|normal\|low`, `--coalesce-key`, `--ref`, `--thread-id`, `--operator-approved`, `--wake`, `--allow-deferred`) |
 | `amail inbox <agent> [--state ...]` | List/filter envelopes (`--state unread\|claimed\|done\|dead\|active\|all`, `--from`, `--thread-id`, `--priority`, `--query`, `--since`, `--limit`) |
@@ -313,7 +326,7 @@ amail install-agy-sidecar --uninstall
 
 ## Testing & Explicit Non-Goals
 
-Run the full 54-test unit + unmocked CLI E2E suite (tested continuously on `ubuntu-latest` + `windows-latest` CI and scanned by `gitleaks`):
+Run the full 64-test unit + unmocked CLI E2E suite (tested continuously on `ubuntu-latest` + `windows-latest` CI and scanned by `gitleaks`):
 ```bash
 python3 -m pytest tests/ -v -W error::DeprecationWarning
 ```
