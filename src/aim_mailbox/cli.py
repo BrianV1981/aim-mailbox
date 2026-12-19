@@ -139,7 +139,7 @@ def cmd_agents(args: argparse.Namespace) -> int:
     for aid, cfg in sorted(agents.items()):
         drv = str(cfg.get("driver", "none"))
         sid = cfg.get("session_id") or cfg.get("tmux_session") or cfg.get("http_url")
-        if not sid and drv in ("agy-desktop-sidecar", "agy-cli", "dsh-desktop", "codex-desktop") and cfg.get("cwd"):
+        if not sid and drv in ("agy-desktop-sidecar", "agy-cli", "muse-cli", "dsh-desktop", "codex-desktop") and cfg.get("cwd"):
             sid = "auto(cwd)"
         sid = sid or "-"
         cwd = cfg.get("cwd") or "-"

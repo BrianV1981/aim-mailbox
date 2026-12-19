@@ -39,6 +39,7 @@ DRIVER_NAMES = (
     "agy-cli",
     "opencode-http",
     "grok-cli",
+    "muse-cli",
     "codex-cli",
     "vscode-chat",
     "tmux",
@@ -480,7 +481,7 @@ def check_driver_host_affinity(
                         }
             return None
 
-        if driver in ("agy-cli", "grok-cli", "codex-cli", "codex-desktop", "vscode-chat"):
+        if driver in ("agy-cli", "grok-cli", "muse-cli", "codex-cli", "codex-desktop", "vscode-chat"):
             if explicit_bin and _is_pure_posix_path(explicit_bin) and not has_local_explicit_bin:
                 return {
                     "reason": "HOST_MISMATCH",
@@ -548,7 +549,7 @@ def check_driver_host_affinity(
             return _check_codex_desktop_preclaim_ready(agent_cfg, store=store, host_os=eff_os)
         return None
 
-    if driver in ("agy-cli", "grok-cli", "codex-cli", "vscode-chat"):
+    if driver in ("agy-cli", "grok-cli", "muse-cli", "codex-cli", "vscode-chat"):
         if explicit_bin and _is_windows_drive_path(explicit_bin) and not has_local_explicit_bin:
             return {
                 "reason": "HOST_MISMATCH",
@@ -1203,6 +1204,113 @@ def resolve_latest_agy_session(
                     continue
                 break
             except (sqlite3.Error, MailboxError):
+                break
+    return None
+
+
+def _extract_muse_session_id(raw: str) -> str | None:
+    for line in (raw or "").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        stream = obj.get("stream")
+        if isinstance(stream, dict) and str(stream.get("kind") or "") == "session":
+            sid = str(stream.get("id") or "").strip()
+            if sid:
+                try:
+                    return validate_session_id(sid)
+                except MailboxError:
+                    continue
+        for key in ("session_id", "conversation_id"):
+            val = obj.get(key)
+            if isinstance(val, str) and val.strip():
+                try:
+                    return validate_session_id(val)
+                except MailboxError:
+                    continue
+    return None
+
+
+def resolve_latest_muse_session(
+    cwd: str,
+    *,
+    session_db: str | None = None,
+    home_dir: Path | None = None,
+) -> str | None:
+    """Resolve the most recently updated Muse Code session UUID matching `cwd` via read-only `session-index.db`."""
+    target_key = _normalize_workspace_key(cwd)
+    if not target_key:
+        return None
+
+    if session_db:
+        candidates = [Path(session_db).expanduser()]
+    else:
+        home = home_dir or Path.home()
+        data_home_env = os.environ.get("XDG_DATA_HOME")
+        candidates = []
+        if data_home_env:
+            candidates.append(Path(data_home_env).expanduser() / "muse" / "session-index.db")
+        candidates.append(home / ".local" / "share" / "muse" / "session-index.db")
+
+    for db_path in candidates:
+        if not db_path.is_file():
+            continue
+        for attempt in range(2):
+            try:
+                uri = f"{db_path.resolve().as_uri()}?mode=ro{'' if attempt == 0 else '&immutable=1'}"
+                conn = sqlite3.connect(uri, uri=True, timeout=3.0)
+                try:
+                    cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+                    if "session_id" not in cols or "workspace_root" not in cols:
+                        break
+                    order_parts: list[str] = []
+                    if "msp_updated_at_us" in cols and "updated_at_us" in cols:
+                        order_parts.append("COALESCE(msp_updated_at_us, updated_at_us) DESC")
+                    elif "msp_updated_at_us" in cols:
+                        order_parts.append("msp_updated_at_us DESC")
+                    elif "updated_at_us" in cols:
+                        order_parts.append("updated_at_us DESC")
+                    order_parts.append("rowid DESC")
+                    select_cols = ["session_id", "workspace_root"]
+                    if "workspace_key" in cols:
+                        select_cols.append("workspace_key")
+                    if "status" in cols:
+                        select_cols.append("status")
+                    rows = conn.execute(
+                        f"SELECT {', '.join(select_cols)} FROM sessions ORDER BY {', '.join(order_parts)}"
+                    ).fetchall()
+                finally:
+                    conn.close()
+
+                for row in rows:
+                    raw_sid = str(row[0] or "").strip()
+                    raw_ws = str(row[1] or "").strip()
+                    raw_key = str(row[2] or "").strip() if len(row) > 2 else ""
+                    raw_status = str(row[-1] or "").strip().lower() if "status" in cols else ""
+                    if not raw_sid or raw_status in ("corrupt", "invalid", "failed", "error"):
+                        continue
+                    if not (
+                        (raw_ws and _normalize_workspace_key(raw_ws) == target_key)
+                        or (raw_key and _normalize_workspace_key(raw_key) == target_key)
+                    ):
+                        continue
+                    try:
+                        return validate_session_id(raw_sid)
+                    except MailboxError:
+                        continue
+                break
+            except sqlite3.OperationalError:
+                if attempt == 0:
+                    time.sleep(0.02)
+                    continue
+                break
+            except (sqlite3.Error, OSError):
                 break
     return None
 
@@ -1897,6 +2005,53 @@ def _dispatch_wake_inner(
             "delivered_at": utc_iso(),
         }
 
+    if driver == "muse-cli":
+        muse_bin = agent_cfg.get("binary") or shutil.which("muse") or "muse"
+        resolved_dynamically = False
+        target_sid = session_id
+        if not target_sid and cwd:
+            target_sid = resolve_latest_muse_session(
+                str(cwd),
+                session_db=agent_cfg.get("summary_db"),
+            )
+            resolved_dynamically = target_sid is not None
+        try:
+            max_steps = int(agent_cfg.get("max_model_steps") or 12)
+        except (TypeError, ValueError):
+            max_steps = 12
+        if max_steps <= 0:
+            max_steps = 12
+        cmd = [str(muse_bin), "exec", "--json", "--disable-approval", "--max-model-steps", str(max_steps)]
+        if target_sid:
+            cmd.extend(["--session-id", target_sid])
+        cmd.append(prompt)
+        if dry_run:
+            muse_dry: dict[str, Any] = {
+                "status": "DRY_RUN",
+                "driver": driver,
+                "command": cmd,
+                "delivered_at": utc_iso(),
+            }
+            if resolved_dynamically:
+                muse_dry["resolved_session_id"] = target_sid
+            return muse_dry
+        run_cwd = str(cwd) if (cwd and os.path.isdir(str(cwd))) else None
+        res = _run_capture(cmd, cwd=run_cwd, timeout=timeout)
+        discovered_sid = _extract_muse_session_id(res.stdout) or target_sid
+        muse_res: dict[str, Any] = {
+            "status": "DELIVERED" if res.returncode == 0 else "FAILED",
+            "driver": driver,
+            "command": cmd,
+            "returncode": res.returncode,
+            "stdout": res.stdout,
+            "stderr": res.stderr,
+            "session_id": None if resolved_dynamically else discovered_sid,
+            "delivered_at": utc_iso(),
+        }
+        if resolved_dynamically and discovered_sid:
+            muse_res["resolved_session_id"] = discovered_sid
+        return muse_res
+
     if driver == "codex-desktop":
         explicit_bin = str(agent_cfg.get("binary") or "").strip()
         c_homes = _discover_codex_home_candidates(
@@ -2341,6 +2496,7 @@ def inspect_fleet_health(
     default_bins = {
         "agy-cli": "agy",
         "grok-cli": "grok",
+        "muse-cli": "muse",
         "codex-cli": "codex",
         "vscode-chat": "code",
     }

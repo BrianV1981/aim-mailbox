@@ -26,6 +26,7 @@ from aim_mailbox.drivers import (
     install_agy_sidecar,
     is_agy_session_idle,
     resolve_latest_agy_session,
+    resolve_latest_muse_session,
     uninstall_agy_sidecar,
 )
 from aim_mailbox.store import MailboxError, MailboxStore
@@ -77,6 +78,7 @@ def test_dry_run_across_all_supported_drivers(tmp_path: Path) -> None:
         ("a-cli", {"driver": "agy-cli", "cwd": str(tmp_path)}),
         ("a-http", {"driver": "opencode-http", "http_url": "http://127.0.0.1:4096", "session_id": "ses_1"}),
         ("a-grok", {"driver": "grok-cli", "session_id": "grok-1", "cwd": str(tmp_path)}),
+        ("a-muse", {"driver": "muse-cli", "session_id": "muse-1", "cwd": str(tmp_path)}),
         ("a-codex", {"driver": "codex-cli", "session_id": "th-1"}),
         ("a-vscode", {"driver": "vscode-chat", "cwd": str(tmp_path)}),
         ("a-tmux", {"driver": "tmux", "tmux_session": "dev-pane"}),
@@ -820,6 +822,110 @@ def test_agentapi_stale_wrapper_agy_idle_presence_lock_and_codex_session_extract
     assert "--json" in cmd_used and "--add-dir" in cmd_used
     saved_codex = store.get_agent("codex-worker")
     assert saved_codex is not None and saved_codex["session_id"] == "th_codex_99"
+
+
+def test_muse_cli_driver_captures_and_resumes_session_id(tmp_path: Path) -> None:
+    fake_muse = _make_fake_cli(
+        tmp_path,
+        "fake_muse",
+        (
+            "import json, sys\n"
+            "argv = sys.argv[1:]\n"
+            "sid = argv[argv.index('--session-id') + 1] if '--session-id' in argv else '11111111-2222-4333-8444-555555555555'\n"
+            "print(json.dumps({'stream': {'kind': 'session', 'id': sid}}))\n"
+            "print(json.dumps({'payload_type': 'run.terminal.completed', 'argv': argv}))\n"
+        ),
+    )
+    store = MailboxStore(tmp_path / "mailbox")
+    store.register_agent(
+        "muse-worker",
+        driver="muse-cli",
+        binary=str(fake_muse),
+        cwd=str(tmp_path),
+        summary_db=str(tmp_path / "missing-session-index.db"),
+    )
+    store.send_envelope(from_agent="lead", to_agent="muse-worker", body="run muse", operator_approved=True)
+    s1 = pulse_mailbox(store, agent_id="muse-worker")
+    assert len(s1["dispatched"]) == 1
+    cmd1 = s1["dispatched"][0]["result"]["command"]
+    assert "exec" in cmd1 and "--json" in cmd1
+    assert "--disable-approval" in cmd1
+    assert cmd1[cmd1.index("--max-model-steps") + 1] == "12"
+    assert "--session-id" not in cmd1
+    saved = store.get_agent("muse-worker")
+    assert saved is not None and saved["session_id"] == "11111111-2222-4333-8444-555555555555"
+
+    store.send_envelope(from_agent="lead", to_agent="muse-worker", body="follow-up", operator_approved=True)
+    s2 = pulse_mailbox(store, agent_id="muse-worker")
+    assert len(s2["dispatched"]) == 1
+    cmd2 = s2["dispatched"][0]["result"]["command"]
+    assert cmd2[cmd2.index("--session-id") + 1] == "11111111-2222-4333-8444-555555555555"
+
+
+def test_muse_cli_auto_resolves_latest_session_and_normalizes_windows_paths(tmp_path: Path) -> None:
+    db = tmp_path / "session-index.db"
+    conn = sqlite3.connect(str(db))
+    conn.execute(
+        "CREATE TABLE sessions (session_id TEXT, workspace_root TEXT, workspace_key TEXT, "
+        "updated_at_us INTEGER, msp_updated_at_us INTEGER, status TEXT)"
+    )
+    conn.executemany(
+        "INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?)",
+        [
+            ("aaaaaaaa-1111-4111-8111-111111111111", r"\\?\C:\Projects\app", r"\\?\C:\Projects\app", 100, 100, "valid"),
+            ("bbbbbbbb-2222-4222-8222-222222222222", r"\\?\C:\Projects\app", r"\\?\C:\Projects\app", 200, 250, "valid"),
+            ("cccccccc-3333-4333-8333-333333333333", r"\\?\C:\Projects\other", r"\\?\C:\Projects\other", 999, 999, "valid"),
+        ],
+    )
+    conn.commit()
+    conn.close()
+    assert resolve_latest_muse_session(r"C:\Projects\app", session_db=str(db)) == "bbbbbbbb-2222-4222-8222-222222222222"
+    assert resolve_latest_muse_session("/mnt/c/Projects/app", session_db=str(db)) == "bbbbbbbb-2222-4222-8222-222222222222"
+    assert resolve_latest_muse_session(r"C:\Projects\nope", session_db=str(db)) is None
+
+    fake_muse = _make_fake_cli(
+        tmp_path,
+        "fake_muse_resolve",
+        (
+            "import json, sys\n"
+            "argv = sys.argv[1:]\n"
+            "sid = argv[argv.index('--session-id') + 1] if '--session-id' in argv else 'dddddddd-4444-4444-8444-444444444444'\n"
+            "print(json.dumps({'stream': {'kind': 'session', 'id': sid}}))\n"
+        ),
+    )
+    store = MailboxStore(tmp_path / "mailbox2")
+    store.register_agent(
+        "muse-auto",
+        driver="muse-cli",
+        binary=str(fake_muse),
+        cwd=r"C:\Projects\app",
+        summary_db=str(db),
+    )
+    store.send_envelope(from_agent="lead", to_agent="muse-auto", body="auto resolve", operator_approved=True)
+    s = pulse_mailbox(store, agent_id="muse-auto")
+    assert len(s["dispatched"]) == 1
+    cmd = s["dispatched"][0]["result"]["command"]
+    assert cmd[cmd.index("--session-id") + 1] == "bbbbbbbb-2222-4222-8222-222222222222"
+    assert s["dispatched"][0]["result"]["resolved_session_id"] == "bbbbbbbb-2222-4222-8222-222222222222"
+    saved = store.get_agent("muse-auto")
+    assert saved is not None and "session_id" not in saved
+
+
+def test_muse_cli_host_affinity_and_health(tmp_path: Path) -> None:
+    assert (
+        check_driver_host_affinity({"driver": "muse-cli", "cwd": r"C:\Projects\x"}, host_os="posix") or {}
+    ).get("reason") == "HOST_MISMATCH"
+    assert (check_driver_host_affinity({"driver": "muse-cli", "cwd": "/opt/x"}, host_os="nt") or {}).get("reason") == "HOST_MISMATCH"
+    assert check_driver_host_affinity({"driver": "muse-cli", "cwd": "/opt/x"}, host_os="posix") is None
+
+    fake_muse = _make_fake_cli(tmp_path, "fake_muse_health", "print('{}')\n")
+    store = MailboxStore(tmp_path / "mailbox3")
+    store.register_agent("muse-ready", driver="muse-cli", binary=str(fake_muse), cwd=str(tmp_path))
+    store.register_agent("muse-missing", driver="muse-cli", binary=str(tmp_path / "nope-muse"), cwd=str(tmp_path))
+    report = inspect_fleet_health(store)
+    assert report["agents"]["muse-ready"]["status"] == "READY"
+    assert "muse" in report["agents"]["muse-ready"]["detail"]
+    assert report["agents"]["muse-missing"]["status"] == "OFFLINE"
 
 
 def test_operator_approved_gate_and_configurable_agy_skip_permissions(tmp_path: Path) -> None:

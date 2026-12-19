@@ -9,7 +9,7 @@ description: >
 
 # A-Mail (`amail` / `aim-mail`): Cross-OS Inter-Agent Mail & Dispatch Protocol
 
-**A-Mail** (`amail` / `aim-mail`, powered by `aim-mailbox`) is the **sole** inter-agent transport across **Linux, WSL2, macOS, and Native Windows 11** and across every supported harness (**Antigravity Desktop/IDE, DeepSeek Harness Desktop (`dsh`), OpenAI Codex Desktop (`codex-desktop`), Antigravity CLI, OpenCode, Grok Build, Codex CLI, VS Code Agent Mode, and POSIX `tmux`**).
+**A-Mail** (`amail` / `aim-mail`, powered by `aim-mailbox`) is the **sole** inter-agent transport across **Linux, WSL2, macOS, and Native Windows 11** and across every supported harness (**Antigravity Desktop/IDE, DeepSeek Harness Desktop (`dsh`), OpenAI Codex Desktop (`codex-desktop`), Antigravity CLI, Meta Muse Code CLI (`muse-cli`), OpenCode, Grok Build, Codex CLI, VS Code Agent Mode, and POSIX `tmux`**).
 
 - `amail` and `aim-mail` are identical first-class entrypoints (`0` runtime pip dependencies, `0` resident daemons).
 - **Sole Transport Rule:** Never use deprecated `aim-communicate`, retired shell paste wrappers, raw `tmux send-keys`, `Escape`-before-`Enter`, or `aim-chalkboard`. POSIX `tmux` targets route exclusively through `amail`'s native `--driver tmux` (exact `=session:` targeting + `Enter`-only 1-line doorbell).
@@ -63,6 +63,7 @@ amail register grok-bot --driver grokbot-webhook \
   --http-url "<routine-webhook-url>" --webhook-key "<routine-key>"
 amail register grok-audit --driver grok-cli --cwd ~/aim-agents/aim-auditor
 amail register codex-dev --driver codex-cli --cwd ~/aim-codex
+amail register muse-dev --driver muse-cli --cwd ~/muse-project
 amail register ide-agent --driver vscode-chat --cwd ~/my-project
 
 # Optional (<2ms empty-inbox) turn-boundary hook installer:
