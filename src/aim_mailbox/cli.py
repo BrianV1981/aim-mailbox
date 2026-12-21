@@ -13,14 +13,46 @@ if TYPE_CHECKING:
     from .store import MailboxStore
 
 
+MAX_BODY_BYTES = 1024 * 1024
+
+
 def _ensure_utf8_stdio() -> None:
-    for stream in (sys.stdout, sys.stderr):
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
         reconf = getattr(stream, "reconfigure", None)
         if callable(reconf):
             try:
                 reconf(encoding="utf-8", errors="replace")
             except Exception:
                 pass
+
+
+def _resolve_body(args: argparse.Namespace) -> str:
+    from .store import MailboxError
+
+    body_file = getattr(args, "body_file", None)
+    if body_file is None:
+        return args.body
+    if str(body_file) == "-":
+        buf = getattr(sys.stdin, "buffer", None)
+        try:
+            if buf is not None:
+                raw = buf.read(MAX_BODY_BYTES + 1)
+            else:
+                raw = (sys.stdin.read() if sys.stdin is not None else "").encode("utf-8")
+        except OSError as exc:
+            raise MailboxError(f"Failed to read stdin for --body-file -: {exc}") from exc
+    else:
+        try:
+            with open(body_file, "rb") as fh:
+                raw = fh.read(MAX_BODY_BYTES + 1)
+        except OSError as exc:
+            raise MailboxError(f"Cannot read --body-file {body_file!r}: {exc}") from exc
+    if len(raw) > MAX_BODY_BYTES:
+        raise MailboxError(f"--body-file exceeds maximum size of {MAX_BODY_BYTES} bytes.")
+    try:
+        return raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise MailboxError(f"--body-file must be valid UTF-8: {exc}") from exc
 
 
 def _resolve_store(args: argparse.Namespace) -> MailboxStore:
@@ -261,7 +293,7 @@ def cmd_send(args: argparse.Namespace) -> int:
         to_agent=args.to_agent,
         reply_to=args.reply_to,
         subject=args.subject or "",
-        body=args.body,
+        body=_resolve_body(args),
         refs=args.refs,
         thread_id=args.thread_id,
         hop_count=args.hop_count,
@@ -378,7 +410,7 @@ def cmd_reply(args: argparse.Namespace) -> int:
     sent = store.reply_message(
         args.agent,
         args.message_id,
-        body=args.body,
+        body=_resolve_body(args),
         subject=args.subject,
         refs=args.refs,
         ack_parent=not args.no_ack_parent,
@@ -754,7 +786,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.add_argument("--to", dest="to_agent", required=True, help="Recipient logical agent ID")
     p_send.add_argument("--reply-to", default=None, help="Mandatory reply target (defaults to --from)")
     p_send.add_argument("--subject", default="", help="Short message subject")
-    p_send.add_argument("--body", required=True, help="Concise message body")
+    p_send_body = p_send.add_mutually_exclusive_group(required=True)
+    p_send_body.add_argument("--body", default=None, help="Concise single-line message body")
+    p_send_body.add_argument(
+        "--body-file",
+        default=None,
+        help="Read message body from a strict UTF-8 file, or '-' for UTF-8 stdin (max 1 MiB; safe for multiline/Windows)",
+    )
     p_send.add_argument("--ref", dest="refs", action="append", default=[], help="Referenced file path (repeatable)")
     p_send.add_argument("--thread-id", default=None, help="Optional existing thread ID")
     p_send.add_argument("--hop-count", type=int, default=0, help="Initial hop count (default: 0; auto-incremented on known thread_id)")
@@ -792,7 +830,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_reply = sub.add_parser("reply", parents=[common], help="Reply to an envelope's reply_to address and increment hop_count")
     p_reply.add_argument("agent", help="Replying agent ID (owner of parent message)")
     p_reply.add_argument("message_id", help="Parent message ID or unique prefix")
-    p_reply.add_argument("--body", required=True, help="Reply body")
+    p_reply_body = p_reply.add_mutually_exclusive_group(required=True)
+    p_reply_body.add_argument("--body", default=None, help="Single-line reply body")
+    p_reply_body.add_argument(
+        "--body-file",
+        default=None,
+        help="Read reply body from a strict UTF-8 file, or '-' for UTF-8 stdin (max 1 MiB; safe for multiline/Windows)",
+    )
     p_reply.add_argument("--subject", default=None, help="Optional subject override")
     p_reply.add_argument("--ref", dest="refs", action="append", default=[], help="Referenced file path (repeatable)")
     p_reply.add_argument("--no-ack-parent", action="store_true", help="Do not automatically ACK parent message")

@@ -144,8 +144,9 @@ aim-mail --version
   ln -sfn "$(pwd)/bin/amail" ~/.local/bin/amail
   ln -sfn "$(pwd)/bin/aim-mail" ~/.local/bin/aim-mail
   ```
-- **Windows CMD:** `.\bin\amail.cmd --help` / `.\bin\aim-mail.cmd --help`
-- **Windows PowerShell:** `.\bin\amail.ps1 --help` / `.\bin\aim-mail.ps1 --help`
+- **Windows (recommended): native `.exe` console scripts** from `pip install -e .` or `pipx install aim-mailbox` (`amail.exe` / `aim-mail.exe`), which preserve arbitrary argv, multiline bodies, and UTF-8.
+- **Windows PowerShell (zero-install):** `.\bin\amail.ps1 --help` / `.\bin\aim-mail.ps1 --help` (`@args` splatting + UTF-8 mode; safe for multiline/em-dash/metacharacters).
+- **Windows CMD (legacy, simple single-line ASCII only):** `.\bin\amail.cmd --help` / `.\bin\aim-mail.cmd --help`. `cmd.exe` `%*` forwarding cannot preserve newlines, `%VAR%` tokens, or carets; for arbitrary payloads use `--body-file <path>` / `--body-file -`, `bin\amail.ps1`, or native `amail.exe`, and remove any stale `.cmd` forwarding shims that shadow them.
 
 ### Canonical Agent Skill (`aim-mail`)
 Install [`skills/aim-mail/SKILL.md`](skills/aim-mail/SKILL.md) (or via [`aim-skill-library`](https://github.com/BrianV1981/aim-skill-library)) into your harness skill directory (`~/.gemini/skills/aim-mail`, `~/.gemini/antigravity-cli/skills/aim-mail`, `~/.dsh/skills/aim-mail`, `~/.grok/skills/aim-mail`, `~/.codex/skills/aim-mail`, `~/.config/opencode/skills/aim-mail`). A-Mail replaces `aim-communicate` and standalone `tmux` paste scripts across all vessels.
@@ -180,6 +181,11 @@ amail send \
   --ref specs/ep02.json \
   --operator-approved \
   --wake
+
+# Multiline / UTF-8 / shell-metacharacter bodies (recommended, especially on Windows):
+amail send --from aim-joshua --to aim-connect --reply-to aim-joshua \
+  --subject "Schema check" --body-file ./body.txt --operator-approved --wake
+printf '%s' "$body" | amail reply aim-connect <msg_id> --body-file -
 
 # Recipient reads, replies (auto-incrementing hop_count & ACKing parent), or ACKs
 amail inbox aim-connect --state active

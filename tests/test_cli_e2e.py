@@ -34,6 +34,23 @@ def _run_cli(*args: str, env_extra: dict[str, str] | None = None) -> subprocess.
     )
 
 
+def _run_cli_raw(*args: str, stdin_bytes: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
+    env = os.environ.copy()
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{SRC_DIR}{os.pathsep}{existing_pp}" if existing_pp else str(SRC_DIR)
+    kwargs: dict[str, Any] = {
+        "cwd": str(REPO_ROOT),
+        "env": env,
+        "capture_output": True,
+        "timeout": 30,
+    }
+    if stdin_bytes is None:
+        kwargs["stdin"] = subprocess.DEVNULL
+    else:
+        kwargs["input"] = stdin_bytes
+    return subprocess.run([sys.executable, "-m", "aim_mailbox", *args], **kwargs)
+
+
 def test_parser_and_version_parity() -> None:
     parser = build_parser()
     subparsers_actions = [a for a in parser._actions if hasattr(a, "_name_parser_map")]
@@ -1309,5 +1326,173 @@ def test_grokbot_webhook_cli_register_send_wake_and_redaction(tmp_path: Path) ->
         server.shutdown()
         server.server_close()
 
+def test_body_file_and_stdin_preserve_multiline_metachars_and_utf8(tmp_path: Path) -> None:
+    mb = str(tmp_path / "mb")
+    payload = "line1\nline2 — 100% %USERNAME% ^ >&| end"
+    body_path = tmp_path / "body.txt"
+    body_path.write_bytes(payload.encode("utf-8"))
+    r = _run_cli_raw(
+        "send", "--mailbox-dir", mb, "--from", "alice", "--to", "bob",
+        "--subject", "body file", "--body-file", str(body_path),
+        "--ref", "r1", "--priority", "urgent", "--operator-approved", "--json",
+    )
+    assert r.returncode == 0, r.stderr.decode("utf-8", errors="replace")
+    env1 = json.loads(r.stdout.decode("utf-8"))
+    assert env1["body"] == payload
+    assert env1["refs"] == ["r1"]
+    assert env1["priority"] == "urgent"
+    assert env1["operator_approved"] is True
 
+    payload2 = "stdin-line1\nstdin-line2 — 100% %USERNAME% ^ >&|"
+    r2 = _run_cli_raw(
+        "send", "--mailbox-dir", mb, "--from", "alice", "--to", "bob",
+        "--subject", "stdin body", "--body-file", "-", "--json",
+        stdin_bytes=payload2.encode("utf-8"),
+    )
+    assert r2.returncode == 0, r2.stderr.decode("utf-8", errors="replace")
+    env2 = json.loads(r2.stdout.decode("utf-8"))
+    assert env2["body"] == payload2
+
+    reply_payload = "reply line1\nreply line2 — 100% %PATH% ^ 2>&1"
+    reply_path = tmp_path / "reply.txt"
+    reply_path.write_bytes(reply_payload.encode("utf-8"))
+    r3 = _run_cli_raw(
+        "reply", "bob", env1["id"], "--mailbox-dir", mb,
+        "--body-file", str(reply_path), "--json",
+    )
+    assert r3.returncode == 0, r3.stderr.decode("utf-8", errors="replace")
+    rep = json.loads(r3.stdout.decode("utf-8"))
+    assert rep["body"] == reply_payload
+    assert rep["in_reply_to"] == env1["id"]
+
+    r4 = _run_cli_raw(
+        "reply", "bob", env2["id"], "--mailbox-dir", mb,
+        "--body-file", "-", "--json",
+        stdin_bytes="stdin reply\nsecond line — ok".encode("utf-8"),
+    )
+    assert r4.returncode == 0, r4.stderr.decode("utf-8", errors="replace")
+    rep2 = json.loads(r4.stdout.decode("utf-8"))
+    assert rep2["body"] == "stdin reply\nsecond line — ok"
+
+
+def test_body_file_validation_and_size_cap(tmp_path: Path) -> None:
+    mb = str(tmp_path / "mb")
+    valid = tmp_path / "valid.txt"
+    valid.write_text("valid", encoding="utf-8")
+
+    r_mut = _run_cli_raw(
+        "send", "--mailbox-dir", mb, "--from", "a", "--to", "b",
+        "--body", "inline", "--body-file", str(valid),
+    )
+    assert r_mut.returncode != 0
+    r_none = _run_cli_raw("send", "--mailbox-dir", mb, "--from", "a", "--to", "b")
+    assert r_none.returncode != 0
+
+    bad = tmp_path / "bad.txt"
+    bad.write_bytes(b"\xff\xfe")
+    r_bad = _run_cli_raw(
+        "send", "--mailbox-dir", mb, "--from", "a", "--to", "b",
+        "--body-file", str(bad),
+    )
+    assert r_bad.returncode == 1
+    assert b"valid UTF-8" in r_bad.stderr
+
+    r_bad_stdin = _run_cli_raw(
+        "send", "--mailbox-dir", mb, "--from", "a", "--to", "b",
+        "--body-file", "-",
+        stdin_bytes=b"\xff\xfe",
+    )
+    assert r_bad_stdin.returncode == 1
+    assert b"valid UTF-8" in r_bad_stdin.stderr
+
+    missing = tmp_path / "missing.txt"
+    r_missing = _run_cli_raw(
+        "send", "--mailbox-dir", mb, "--from", "a", "--to", "b",
+        "--body-file", str(missing),
+    )
+    assert r_missing.returncode == 1
+    assert b"Cannot read --body-file" in r_missing.stderr
+
+    big = tmp_path / "big.txt"
+    big.write_bytes(b"a" * (1024 * 1024 + 1))
+    r_big = _run_cli_raw(
+        "send", "--mailbox-dir", mb, "--from", "a", "--to", "b",
+        "--body-file", str(big),
+    )
+    assert r_big.returncode == 1
+    assert b"maximum size" in r_big.stderr
+
+
+def test_launcher_shims_enforce_utf8_and_windows_ps1_preserves_payload(tmp_path: Path) -> None:
+    for name in ("amail.cmd", "aim-mail.cmd"):
+        txt = (REPO_ROOT / "bin" / name).read_text(encoding="utf-8")
+        assert "-X utf8" in txt
+        assert "PYTHONUTF8=1" in txt
+        assert "PYTHONIOENCODING=utf-8" in txt
+    for name in ("amail.ps1", "aim-mail.ps1"):
+        txt = (REPO_ROOT / "bin" / name).read_text(encoding="utf-8")
+        assert "-X utf8" in txt
+        assert "@args" in txt
+        assert "PYTHONUTF8" in txt
+    for name in ("amail", "aim-mail"):
+        txt = (REPO_ROOT / "bin" / name).read_text(encoding="utf-8")
+        assert "-X utf8 -S" in txt
+
+    if os.name != "nt":
+        return
+
+    import shutil
+
+    mb = str(tmp_path / "mb")
+    ps1 = REPO_ROOT / "bin" / "amail.ps1"
+    ps_exe = shutil.which("powershell") or shutil.which("powershell.exe") or shutil.which("pwsh")
+    assert ps_exe, "PowerShell is required on Windows CI"
+
+    def _ps_quote(value: str) -> str:
+        return value.replace("'", "''")
+
+    payload_expr = '("line1`nline2 " + [char]0x2014 + " 100% %USERNAME% ^ >&|")'
+    script_path = tmp_path / "run_ps1_payload.ps1"
+    script_path.write_text(
+        "$ErrorActionPreference = 'Stop'\n"
+        f"& '{_ps_quote(str(ps1))}' send --mailbox-dir '{_ps_quote(mb)}' "
+        "--from tester --to target --subject 'ps1 payload' "
+        f"--body {payload_expr} --ref r1 --priority urgent --operator-approved --json\n"
+        "exit $LASTEXITCODE\n",
+        encoding="utf-8",
+    )
+    res = subprocess.run(
+        [str(ps_exe), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script_path)],
+        cwd=str(tmp_path),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=30,
+    )
+    assert res.returncode == 0, res.stderr.decode("utf-8", errors="replace")
+    env_ps = json.loads(res.stdout.decode("utf-8"))
+    assert env_ps["body"] == "line1\nline2 — 100% %USERNAME% ^ >&|"
+    assert env_ps["refs"] == ["r1"]
+    assert env_ps["priority"] == "urgent"
+    assert env_ps["operator_approved"] is True
+
+    body_path = tmp_path / "cmd body.txt"
+    body_path.write_bytes("cmd line1\ncmd line2 — 100% %USERNAME% ^ >&|".encode("utf-8"))
+    cmd_shim = REPO_ROOT / "bin" / "amail.cmd"
+    res_cmd = subprocess.run(
+        [
+            "cmd.exe", "/c", str(cmd_shim), "send",
+            "--mailbox-dir", mb, "--from", "tester", "--to", "target",
+            "--body-file", str(body_path), "--ref", "r2",
+            "--priority", "urgent", "--operator-approved", "--json",
+        ],
+        cwd=str(tmp_path),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=30,
+    )
+    assert res_cmd.returncode == 0, res_cmd.stderr.decode("utf-8", errors="replace")
+    env_cmd = json.loads(res_cmd.stdout.decode("utf-8"))
+    assert env_cmd["body"] == "cmd line1\ncmd line2 — 100% %USERNAME% ^ >&|"
+    assert env_cmd["refs"] == ["r2"]
+    assert env_cmd["operator_approved"] is True
 
