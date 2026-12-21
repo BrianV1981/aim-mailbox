@@ -1,5 +1,12 @@
 # Memory Log
 
+## [2026-12-21] ingest | Fixed Windows Launcher Argument/UTF-8 Corruption (`#32`) & Native `.exe` Rollout
+- Closed `BrianV1981/aim-mailbox#32` (`ff35247`, `70/70` pytest Linux + `windows-latest` CI + `gitleaks` green) after joint diagnosis with `philosophers-after-dark` of the 06:05 Ep 6 dispatch failure:
+  - **Root cause confirmed:** chained Windows batch shims (`%USERPROFILE%\.cargo\bin\amail.cmd` -> `C:\aim-mailbox\bin\amail.cmd`) forward via cmd.exe `%*`, which truncates at the first newline and drops trailing flags (`--ref`, `--priority`, `--operator-approved`, `--json`), expands/strips `%VAR%`/`%`, doubles `^`, and leaves UTF-8 codepage/caller-dependent. The failed envelope stayed in `aim-social-studio/unread/` with `attempts=0` because `operator_approved` was dropped -> pre-claim `OPERATOR_APPROVAL_REQUIRED` deferral; the Antigravity Sidecar (pid `51652`) was healthy throughout.
+  - **Fix:** added `--body-file <path>` and `--body-file -` (strict UTF-8 stdin, 1 MiB cap, mutually exclusive with `--body`) to `send`/`reply`; reconfigured `stdin` + `stdout` + `stderr` to UTF-8 in `cli.py`; all launchers now force `-X utf8` / `PYTHONUTF8=1` / `PYTHONIOENCODING=utf-8`; `bin\amail.ps1`/`aim-mail.ps1` keep safe `@args` splatting; legacy `.cmd` shims are documented as simple single-line ASCII only with `--body-file`/`.ps1`/native `.exe` guidance.
+  - **TDD:** Linux + Windows tests cover multiline bodies, `%VAR%`, `100%`, `^`, `>&|`, UTF-8 em-dash via `.ps1`, `--body-file` file/stdin, size cap, invalid UTF-8, and `.cmd --body-file`.
+  - **Live Win11:** installed editable package entrypoints (`pip install --user -e C:\aim-mailbox`) creating native `amail.exe`/`aim-mail.exe` under `%APPDATA%\Python\Python314\Scripts`, prepended that dir to User PATH via `Set-ItemProperty` (no `WM_SETTINGCHANGE` broadcast), removed stale `.cargo\bin\amail.cmd`/`aim-mail.cmd` shims, verified `where amail` resolves native `amail.exe`, and verified multiline + em-dash + `%`/`^`/`>&|` payload round-trip via native exe and `--body-file`.
+
 ## [2026-12-19] ingest | Closed `#29` GitHub Issues Cloud Mailbox as Out of Scope (Cloud-to-Cloud Idea, Not A-Mail)
 - Operator decision: GitHub Issues / `aim-chalkboard` cloud-to-cloud messaging is **out of scope for `aim-mailbox`** ("amail is amail" — local post office, `0` deps/daemons, `<= 15` verbs). Closed `BrianV1981/aim-mailbox#29` as `not planned`, deleted the draft design comment, and removed the temporary design page from `memory-wiki/`.
 
