@@ -26,39 +26,76 @@ def _ensure_utf8_stdio() -> None:
                 pass
 
 
-def _resolve_body(args: argparse.Namespace) -> str:
+def _read_regular_utf8_file(path_str: str, *, flag_name: str, max_bytes: int = MAX_BODY_BYTES) -> str:
+    import stat
+    from pathlib import Path
     from .store import MailboxError
 
-    body_file = getattr(args, "body_file", None)
-    if body_file is None:
-        return args.body
-    if str(body_file) == "-":
+    if str(path_str) == "-":
         buf = getattr(sys.stdin, "buffer", None)
         try:
             if buf is not None:
-                raw = buf.read(MAX_BODY_BYTES + 1)
+                raw = buf.read(max_bytes + 1)
             else:
                 raw = (sys.stdin.read() if sys.stdin is not None else "").encode("utf-8")
         except OSError as exc:
-            raise MailboxError(f"Failed to read stdin for --body-file -: {exc}") from exc
+            raise MailboxError(f"Failed to read stdin for {flag_name} -: {exc}") from exc
     else:
         try:
-            with open(body_file, "rb") as fh:
-                raw = fh.read(MAX_BODY_BYTES + 1)
+            resolved = Path(path_str).expanduser().resolve()
         except OSError as exc:
-            raise MailboxError(f"Cannot read --body-file {body_file!r}: {exc}") from exc
-    if len(raw) > MAX_BODY_BYTES:
-        raise MailboxError(f"--body-file exceeds maximum size of {MAX_BODY_BYTES} bytes.")
+            raise MailboxError(f"Cannot resolve {flag_name} {path_str!r}: {exc}") from exc
+        if os.name != "nt":
+            res_posix = str(resolved)
+            for forbidden_root in ("/proc", "/sys", "/dev"):
+                if res_posix == forbidden_root or res_posix.startswith(forbidden_root + "/"):
+                    raise MailboxError(f"Unsafe {flag_name} path {path_str!r}: special filesystem paths are forbidden.")
+        open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(str(resolved), open_flags)
+        except OSError as exc:
+            raise MailboxError(f"Cannot read {flag_name} {path_str!r}: {exc}") from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise MailboxError(f"Unsafe {flag_name} {path_str!r}: must be a regular file.")
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                raw = fh.read(max_bytes + 1)
+        except MailboxError:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            raise
+        except OSError as exc:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            raise MailboxError(f"Cannot read {flag_name} {path_str!r}: {exc}") from exc
+    if len(raw) > max_bytes:
+        raise MailboxError(f"{flag_name} exceeds maximum size of {max_bytes} bytes.")
     try:
         return raw.decode("utf-8", errors="strict")
     except UnicodeDecodeError as exc:
-        raise MailboxError(f"--body-file must be valid UTF-8: {exc}") from exc
+        raise MailboxError(f"{flag_name} must be valid UTF-8: {exc}") from exc
+
+
+def _resolve_body(args: argparse.Namespace) -> str:
+    body_file = getattr(args, "body_file", None)
+    if body_file is None:
+        return args.body
+    return _read_regular_utf8_file(str(body_file), flag_name="--body-file", max_bytes=MAX_BODY_BYTES)
 
 
 def _resolve_store(args: argparse.Namespace) -> MailboxStore:
     from .store import MailboxStore
 
-    mb_dir = getattr(args, "mailbox_dir", None)
+    pinned = os.environ.get("AIM_MAILBOX_PINNED_DIR", "").strip()
+    mb_dir = pinned or getattr(args, "mailbox_dir", None)
     return MailboxStore(mb_dir)
 
 
@@ -73,9 +110,13 @@ def _emit(payload: Any, as_json: bool, human_lines: list[str] | None = None) -> 
 
 
 def _redact_agent_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    from .store import redact_webhook_url
+
     out = dict(entry)
     if out.get("webhook_key"):
         out["webhook_key"] = "***"
+    if str(out.get("driver") or "").strip() == "grokbot-webhook" and out.get("http_url"):
+        out["http_url"] = redact_webhook_url(str(out["http_url"]))
     return out
 
 
@@ -100,6 +141,11 @@ def cmd_register(args: argparse.Namespace) -> int:
         except ValueError as exc:
             raise MailboxError(f"Invalid --command-json: {exc}") from exc
 
+    webhook_key_val = args.webhook_key
+    webhook_key_file = getattr(args, "webhook_key_file", None)
+    if webhook_key_file is not None:
+        webhook_key_val = _read_regular_utf8_file(str(webhook_key_file), flag_name="--webhook-key-file", max_bytes=8192).strip()
+
     entry = store.register_agent(
         args.agent,
         driver=args.driver,
@@ -108,7 +154,8 @@ def cmd_register(args: argparse.Namespace) -> int:
         clear_session_id=args.clear_session_id,
         tmux_session=args.tmux_session,
         http_url=args.http_url,
-        webhook_key=args.webhook_key,
+        webhook_key=webhook_key_val,
+        webhook_key_env=getattr(args, "webhook_key_env", None),
         command=cmd_list,
         binary=args.binary,
         summary_db=args.summary_db,
@@ -170,7 +217,12 @@ def cmd_agents(args: argparse.Namespace) -> int:
         return 0
     for aid, cfg in sorted(agents.items()):
         drv = str(cfg.get("driver", "none"))
-        sid = cfg.get("session_id") or cfg.get("tmux_session") or cfg.get("http_url")
+        raw_url = cfg.get("http_url")
+        if drv == "grokbot-webhook" and raw_url:
+            from .store import redact_webhook_url
+
+            raw_url = redact_webhook_url(str(raw_url))
+        sid = cfg.get("session_id") or cfg.get("tmux_session") or raw_url
         if not sid and drv in ("agy-desktop-sidecar", "agy-cli", "muse-cli", "dsh-desktop", "codex-desktop") and cfg.get("cwd"):
             sid = "auto(cwd)"
         sid = sid or "-"
@@ -463,6 +515,7 @@ def _read_stdin_json_nonblocking() -> dict[str, Any]:
 
 def cmd_check(args: argparse.Namespace) -> int:
     import json
+    from .store import sanitize_display_agent_id
 
     store = _resolve_store(args)
     unread = store.list_inbox(args.agent, state="unread")
@@ -471,11 +524,11 @@ def cmd_check(args: argparse.Namespace) -> int:
     if args.json:
         _emit({"agent": args.agent, "unread_count": count, "message_ids": [m["id"] for m in unread]}, True)
         return 0
+    senders = ", ".join(sorted({sanitize_display_agent_id(m.get("from")) for m in unread}))
     if fmt == "agy-inject":
         if count == 0:
             print("{}")
             return 0
-        senders = ", ".join(sorted({str(m.get("from", "peer")) for m in unread}))
         notice = (
             f"[AIM-MAILBOX: {count} unread message(s) for '{args.agent}' from {senders} — "
             f"run `aim-mail inbox {args.agent}` and `aim-mail read {args.agent}`]"
@@ -490,7 +543,6 @@ def cmd_check(args: argparse.Namespace) -> int:
         if hook_in.get("continuationActive"):
             print("{}")
             return 0
-        senders = ", ".join(sorted({str(m.get("from", "peer")) for m in unread}))
         notice = (
             f"[AIM-MAILBOX: {count} unread message(s) for '{args.agent}' from {senders} — "
             f"run `aim-mail inbox {args.agent}` and `aim-mail read {args.agent}`]"
@@ -502,7 +554,6 @@ def cmd_check(args: argparse.Namespace) -> int:
         if not args.quiet and not args.inject:
             print(f"0 unread messages for '{args.agent}'.")
         return 0
-    senders = ", ".join(sorted({str(m.get("from", "peer")) for m in unread}))
     if args.inject:
         print(
             f"[AIM-MAILBOX: {count} unread message(s) for '{args.agent}' from {senders} — "
@@ -705,7 +756,7 @@ def build_parser() -> argparse.ArgumentParser:
     from .drivers import DRIVER_NAMES
     from .hooks import HARNESS_NAMES
     from .store import BOX_STATES, PRIORITY_LEVELS
-    common = argparse.ArgumentParser(add_help=False)
+    common = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     common.add_argument(
         "--mailbox-dir",
         default=argparse.SUPPRESS,
@@ -716,6 +767,7 @@ def build_parser() -> argparse.ArgumentParser:
     prog_name = "amail" if invoked in ("amail", "amail.cmd", "amail.ps1", "amail.exe") else "aim-mail"
     parser = argparse.ArgumentParser(
         prog=prog_name,
+        allow_abbrev=False,
         description="A-Mail (amail / aim-mail): Zero-daemon, zero-LLM local Maildir post office and cross-OS wake dispatcher for AI agents.",
     )
     parser.add_argument("--version", action="version", version=f"A-Mail (amail / aim-mail) {__version__}")
@@ -727,12 +779,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
-    p_reg = sub.add_parser("register", parents=[common], help="Register or update an agent and wake driver")
+    p_reg = sub.add_parser("register", parents=[common], allow_abbrev=False, help="Register or update an agent and wake driver")
     p_reg.add_argument("agent", help="Logical agent ID (e.g., aim-auditor)")
     p_reg.add_argument("--driver", choices=DRIVER_NAMES, default=None, help="Last-mile wake driver")
     p_reg.add_argument("--cwd", default=None, help="Agent project working directory")
-    p_reg.add_argument("--session-id", default=None, help="Optional pinned conversation/session UUID (omit to auto-resolve from --cwd on Antigravity)")
-    p_reg.add_argument("--clear-session-id", action="store_true", help="Clear pinned session_id so Antigravity drivers follow latest session in --cwd")
+    p_reg.add_argument("--session-id", default=None, help="Optional pinned conversation/session UUID (omit to auto-resolve from --cwd)")
+    p_reg.add_argument("--clear-session-id", action="store_true", help="Clear pinned session_id so drivers follow latest session in --cwd")
     p_reg.add_argument("--tmux-session", default=None, help="Target tmux session name (tmux driver)")
     p_reg.add_argument(
         "--http-url",
@@ -744,8 +796,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Grok Bot routine webhook bearer key/token for grokbot-webhook (empty string clears; redacted in CLI output)",
     )
+    p_reg.add_argument(
+        "--webhook-key-file",
+        default=None,
+        help="Read Grok Bot webhook bearer key from a regular UTF-8 file or '-' stdin (avoids shell history/argv exposure)",
+    )
+    p_reg.add_argument(
+        "--webhook-key-env",
+        default=None,
+        help="Environment variable name holding the Grok Bot webhook bearer key (avoids storing plaintext key in agents.json)",
+    )
     p_reg.add_argument("--binary", default=None, help="Optional explicit harness binary path")
-    p_reg.add_argument("--summary-db", default=None, help="Optional explicit Antigravity conversation_summaries.db path")
+    p_reg.add_argument("--summary-db", default=None, help="Optional explicit session DB path (Antigravity/Codex/Muse)")
     p_reg.add_argument("--command-json", default=None, help="JSON list of command args for 'command' driver")
     p_reg.add_argument(
         "--allow-unapproved",
@@ -757,7 +819,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--dangerously-skip-permissions",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Pass --dangerously-skip-permissions when invoking agy-cli driver (disabled by default)",
+        help="Opt-in approval bypass for headless CLI drivers (agy-cli --dangerously-skip-permissions, muse-cli --disable-approval; disabled by default)",
     )
     p_reg.add_argument(
         "--allow-skip-permissions",
@@ -777,11 +839,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_reg.add_argument("--dnd-reason", default=None, help="Optional human reason shown while DND is active")
     p_reg.add_argument("--json", action="store_true", help="Emit JSON output")
 
-    p_agents = sub.add_parser("agents", parents=[common], help="List registered agents, drivers, and optional live health")
+    p_agents = sub.add_parser("agents", parents=[common], allow_abbrev=False, help="List registered agents, drivers, and optional live health")
     p_agents.add_argument("--check", action="store_true", help="Probe live session/Sidecar presence, DND state, and queue counts")
     p_agents.add_argument("--json", action="store_true", help="Emit JSON output")
 
-    p_send = sub.add_parser("send", parents=[common], help="Send an envelope to a recipient's unread Maildir")
+    p_send = sub.add_parser("send", parents=[common], allow_abbrev=False, help="Send an envelope to a recipient's unread Maildir")
     p_send.add_argument("--from", dest="from_agent", required=True, help="Sender logical agent ID")
     p_send.add_argument("--to", dest="to_agent", required=True, help="Recipient logical agent ID")
     p_send.add_argument("--reply-to", default=None, help="Mandatory reply target (defaults to --from)")
@@ -791,7 +853,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_send_body.add_argument(
         "--body-file",
         default=None,
-        help="Read message body from a strict UTF-8 file, or '-' for UTF-8 stdin (max 1 MiB; safe for multiline/Windows)",
+        help="Read message body from a regular UTF-8 file, or '-' for UTF-8 stdin (max 1 MiB; safe for multiline/Windows)",
     )
     p_send.add_argument("--ref", dest="refs", action="append", default=[], help="Referenced file path (repeatable)")
     p_send.add_argument("--thread-id", default=None, help="Optional existing thread ID")
@@ -809,7 +871,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_send.add_argument("--json", action="store_true", help="Emit JSON output")
 
-    p_inbox = sub.add_parser("inbox", parents=[common], help="List envelopes in an agent's mailbox")
+    p_inbox = sub.add_parser("inbox", parents=[common], allow_abbrev=False, help="List envelopes in an agent's mailbox")
     p_inbox.add_argument("agent", help="Target agent ID")
     p_inbox.add_argument("--state", choices=(*BOX_STATES, "active", "all"), default="unread", help="Envelope state filter")
     p_inbox.add_argument("--from", dest="from_agent", default=None, help="Filter by sender agent ID")
@@ -820,14 +882,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_inbox.add_argument("--limit", type=int, default=None, help="Maximum number of matching envelopes to return")
     p_inbox.add_argument("--json", action="store_true", help="Emit JSON output")
 
-    p_read = sub.add_parser("read", parents=[common], help="Read a specific or oldest unread envelope")
+    p_read = sub.add_parser("read", parents=[common], allow_abbrev=False, help="Read a specific or oldest unread envelope")
     p_read.add_argument("agent", help="Target agent ID")
     p_read.add_argument("message_id", nargs="?", default=None, help="Message ID or unique prefix (default: oldest unread)")
     p_read.add_argument("--claim", action="store_true", help="Atomically move unread envelope to claimed/")
     p_read.add_argument("--ack", action="store_true", help="Atomically acknowledge and move envelope to done/")
     p_read.add_argument("--json", action="store_true", help="Emit JSON output")
 
-    p_reply = sub.add_parser("reply", parents=[common], help="Reply to an envelope's reply_to address and increment hop_count")
+    p_reply = sub.add_parser("reply", parents=[common], allow_abbrev=False, help="Reply to an envelope's reply_to address and increment hop_count")
     p_reply.add_argument("agent", help="Replying agent ID (owner of parent message)")
     p_reply.add_argument("message_id", help="Parent message ID or unique prefix")
     p_reply_body = p_reply.add_mutually_exclusive_group(required=True)
@@ -835,7 +897,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_reply_body.add_argument(
         "--body-file",
         default=None,
-        help="Read reply body from a strict UTF-8 file, or '-' for UTF-8 stdin (max 1 MiB; safe for multiline/Windows)",
+        help="Read reply body from a regular UTF-8 file, or '-' for UTF-8 stdin (max 1 MiB; safe for multiline/Windows)",
     )
     p_reply.add_argument("--subject", default=None, help="Optional subject override")
     p_reply.add_argument("--ref", dest="refs", action="append", default=[], help="Referenced file path (repeatable)")
@@ -856,20 +918,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_reply.add_argument("--json", action="store_true", help="Emit JSON output")
 
-    p_ack = sub.add_parser("ack", parents=[common], help="Acknowledge an envelope and move it to done/")
+    p_ack = sub.add_parser("ack", parents=[common], allow_abbrev=False, help="Acknowledge an envelope and move it to done/")
     p_ack.add_argument("agent", help="Target agent ID")
     p_ack.add_argument("message_id", help="Message ID or unique prefix")
     p_ack.add_argument("--note", default="", help="Optional completion note")
     p_ack.add_argument("--json", action="store_true", help="Emit JSON output")
 
-    p_check = sub.add_parser("check", parents=[common], help="Fast (<15ms) unread check for turn hooks")
+    p_check = sub.add_parser("check", parents=[common], allow_abbrev=False, help="Fast (<15ms) unread check for turn hooks")
     p_check.add_argument("agent", help="Target agent ID")
     p_check.add_argument("--inject", action="store_true", help="Print steering notice only when unread > 0")
     p_check.add_argument("--quiet", action="store_true", help="Suppress output")
     p_check.add_argument("--format", choices=("text", "agy-inject", "agy-stop"), default="text", help="Output format for turn hooks")
     p_check.add_argument("--json", action="store_true", help="Emit JSON output")
 
-    p_wait = sub.add_parser("wait", parents=[common], help="Block at zero LLM cost until unread mail arrives")
+    p_wait = sub.add_parser("wait", parents=[common], allow_abbrev=False, help="Block at zero LLM cost until unread mail arrives")
     p_wait.add_argument("agent", help="Target agent ID")
     p_wait.add_argument("--thread-id", default=None, help="Optional thread_id filter")
     p_wait.add_argument("--timeout", type=float, default=60.0, help="Timeout in seconds (default: 60)")
@@ -877,21 +939,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_wait.add_argument("--claim", action="store_true", help="Atomically claim matching unread envelope")
     p_wait.add_argument("--json", action="store_true", help="Emit JSON output")
 
-    p_pulse = sub.add_parser("pulse", parents=[common], help="Single-pass zero-LLM wake sweep for cron / Task Scheduler")
+    p_pulse = sub.add_parser("pulse", parents=[common], allow_abbrev=False, help="Single-pass zero-LLM wake sweep for cron / Task Scheduler")
     p_pulse.add_argument("--agent", default=None, help="Dispatch only for a single agent ID")
     p_pulse.add_argument("--dry-run", action="store_true", help="Inspect planned wake commands without executing")
     p_pulse.add_argument("--timeout", type=float, default=300.0, help="Per-driver execution timeout in seconds")
     p_pulse.add_argument("--low-batch-window", type=float, default=30.0, help="Defer low-priority mail until oldest waits N seconds (default: 30; 0 disables)")
     p_pulse.add_argument("--json", action="store_true", help="Emit JSON output")
 
-    p_watch = sub.add_parser("watch", parents=[common], help="Continuous zero-LLM Maildir watch loop (for Sidecars)")
+    p_watch = sub.add_parser("watch", parents=[common], allow_abbrev=False, help="Continuous zero-LLM Maildir watch loop (for Sidecars)")
     p_watch.add_argument("--agent", default=None, help="Watch only a single agent ID")
     p_watch.add_argument("--interval", type=float, default=1.5, help="Poll interval in seconds (default: 1.5)")
     p_watch.add_argument("--max-cycles", type=int, default=None, help="Optional cycle limit (testing)")
     p_watch.add_argument("--timeout", type=float, default=300.0, help="Per-driver execution timeout in seconds")
     p_watch.add_argument("--low-batch-window", type=float, default=30.0, help="Defer low-priority mail until oldest waits N seconds (default: 30; 0 disables)")
 
-    p_gc = sub.add_parser("gc", parents=[common], help="Prune or archive aged terminal envelopes from done/ and dead/")
+    p_gc = sub.add_parser("gc", parents=[common], allow_abbrev=False, help="Prune or archive aged terminal envelopes from done/ and dead/")
     p_gc.add_argument("--agent", default=None, help="Limit retention GC to a single agent ID")
     p_gc.add_argument("--done-days", type=int, default=14, help="Retention days for done/ envelopes (default: 14)")
     p_gc.add_argument("--dead-days", type=int, default=30, help="Retention days for dead/ envelopes (default: 30)")
@@ -902,6 +964,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sidecar = sub.add_parser(
         "install-agy-sidecar",
         parents=[common],
+        allow_abbrev=False,
         help="Install or uninstall the Antigravity Desktop Sidecar config",
     )
     p_sidecar.add_argument("--config-dir", default=None, help="Override ~/.gemini/config directory")
@@ -914,6 +977,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hooks = sub.add_parser(
         "install-hooks",
         parents=[common],
+        allow_abbrev=False,
         help="Install or uninstall non-destructive turn-boundary check hooks",
     )
     p_hooks.add_argument("--harness", required=True, choices=HARNESS_NAMES, help="Target AI harness")
@@ -924,7 +988,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hooks.add_argument("--dry-run", action="store_true", help="Preview target path and command without writing files")
     p_hooks.add_argument("--json", action="store_true", help="Emit JSON output")
 
-    p_desc = sub.add_parser("describe", parents=[common], help="Print compact JSON schema of CLI commands and drivers")
+    p_desc = sub.add_parser("describe", parents=[common], allow_abbrev=False, help="Print compact JSON schema of CLI commands and drivers")
     p_desc.add_argument("--json", action="store_true", help="Emit JSON output (always JSON)")
     return parser
 

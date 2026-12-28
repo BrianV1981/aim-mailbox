@@ -103,13 +103,34 @@ def _sanitize_cli_args(subcommand: str, raw_args: Any) -> tuple[list[str] | None
         if skip_next:
             skip_next = False
             continue
+        flag_name = item.split("=", 1)[0].lower() if item.startswith("-") else ""
         if item == "--mailbox-dir":
             skip_next = True
             continue
         if item.startswith("--mailbox-dir="):
             continue
+        if flag_name and (
+            flag_name.startswith("--mailbox")
+            or flag_name in ("--m", "--ma", "--mai", "--mail", "--mailb", "--mailbo")
+        ):
+            return None, f"Overriding --mailbox-dir via {flag_name!r} is forbidden on Host-plane aim_mail."
+        if flag_name and (
+            flag_name == "--body-file"
+            or flag_name.startswith("--body-f")
+            or flag_name in ("--body-", "--body-fi", "--body-fil")
+        ):
+            return None, "--body-file is forbidden on Host-plane aim_mail; pass UTF-8 text directly via --body."
+        if flag_name and (
+            flag_name.startswith("--operator")
+            or flag_name.startswith("--no-operator")
+            or flag_name.startswith("--hop")
+            or flag_name.startswith("--max-h")
+        ):
+            return None, f"Flag {flag_name!r} is forbidden on Host-plane aim_mail."
 
         if subcommand == "wait":
+            if flag_name.startswith("--time") and flag_name != "--timeout":
+                return None, f"Abbreviated timeout flag {flag_name!r} is forbidden; use exact --timeout."
             if item == "--timeout" and i < len(raw_list) and isinstance(raw_list[i], str):
                 saw_timeout = True
                 try:
@@ -161,12 +182,14 @@ def execute_aim_mail_tool(
     existing_pp = env.get("PYTHONPATH", "").strip()
     pkg_src = str(_PKG_SRC_ROOT)
     env["PYTHONPATH"] = f"{pkg_src}{os.pathsep}{existing_pp}" if existing_pp else pkg_src
+    env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
-    if default_agent:
-        env.setdefault("AIM_MAIL_DEFAULT_AGENT", default_agent)
+    env["AIM_MAILBOX_PINNED_DIR"] = str(mailbox_dir)
 
     cmd = [
         sys.executable,
+        "-X",
+        "utf8",
         "-m",
         "aim_mailbox",
         "--mailbox-dir",

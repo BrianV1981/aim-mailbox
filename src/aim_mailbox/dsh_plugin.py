@@ -59,6 +59,9 @@ const ALLOWED_SUBCOMMANDS = new Set([
 ]);
 
 const MAX_WAKE_BODY_BYTES = 256 * 1024;
+const MAX_TOOL_ARGS = 64;
+const MAX_TOOL_ARG_CHARS = 32768;
+const MAX_TOOL_WAIT_TIMEOUT_SEC = 55;
 const SAFE_AGENT_ID = /^[a-z0-9][a-z0-9_.-]{0,63}$/;
 
 function sanitizeAgentId(raw) {
@@ -192,7 +195,7 @@ function scanUnreadSummary(mailboxDir, agentId) {
     try {
       const env = JSON.parse(fs.readFileSync(path.join(unreadDir, fn), "utf8"));
       ids.push(String(env.id || fn.slice(0, -5)));
-      senders.add(String(env.from || "peer"));
+      senders.add(sanitizeAgentId(env.from) || "peer");
     } catch {
       ids.push(fn.slice(0, -5));
     }
@@ -238,7 +241,26 @@ function verifyBearerToken(authHeader, expectedToken) {
   return actual.byteLength === expected.byteLength && timingSafeEqual(actual, expected);
 }
 
-async function resolveOrCreateDshSession(ctx, { sessionId, cwd }) {
+function isRegisteredDshWorkspace(mailboxDir, targetKey) {
+  if (!targetKey) return false;
+  const agentsFile = path.join(mailboxDir, "agents.json");
+  if (!fs.existsSync(agentsFile)) return false;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(agentsFile, "utf8"));
+    const agents = parsed && typeof parsed.agents === "object" ? parsed.agents : {};
+    for (const cfg of Object.values(agents)) {
+      if (!cfg || typeof cfg !== "object") continue;
+      if (String(cfg.driver || "") !== "dsh-desktop") continue;
+      const cfgKey = tryRealpathKey(cfg.cwd || "");
+      if (cfgKey && cfgKey === targetKey) return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+async function resolveOrCreateDshSession(ctx, { sessionId, cwd, mailboxDir }) {
   const explicitSid = String(sessionId || "").trim();
   if (explicitSid) {
     return { sessionId: explicitSid, resolvedDynamically: false };
@@ -293,7 +315,11 @@ async function resolveOrCreateDshSession(ctx, { sessionId, cwd }) {
   if (process.platform === "win32" && mWsl) {
     localCwd = `${mWsl[1].toUpperCase()}:\\${(mWsl[2] || "").replace(/\//g, "\\")}`;
   }
-  if (fs.existsSync(localCwd) && fs.statSync(localCwd).isDirectory()) {
+  if (
+    isRegisteredDshWorkspace(mailboxDir, targetKey) &&
+    fs.existsSync(localCwd) &&
+    fs.statSync(localCwd).isDirectory()
+  ) {
     const canonicalCwd = fs.realpathSync(localCwd);
     let wsCreated = null;
     if (typeof ctx.workspaceRegistry?.create === "function") {
@@ -416,25 +442,84 @@ export async function apply(ctx, config = {}) {
           );
         }
         const rawArgs = Array.isArray(args?.args) ? args.args : [];
+        if (rawArgs.length > MAX_TOOL_ARGS) {
+          return Promise.reject(new Error(`aim_mail 'args' exceeds maximum of ${MAX_TOOL_ARGS} items.`));
+        }
         const cleanArgs = [];
-        for (const item of rawArgs) {
-          const token = String(item);
+        let sawTimeout = false;
+        for (let idx = 0; idx < rawArgs.length; idx += 1) {
+          const token = String(rawArgs[idx]);
           if (token.includes("\0")) {
             return Promise.reject(new Error("aim_mail arguments cannot contain NUL bytes."));
           }
-          if (token === "--mailbox-dir" || token.startsWith("--mailbox-dir=")) {
+          if (token.length > MAX_TOOL_ARG_CHARS) {
+            return Promise.reject(new Error(`aim_mail argument exceeds ${MAX_TOOL_ARG_CHARS} characters.`));
+          }
+          const flagName = token.startsWith("-") ? token.split("=", 1)[0].toLowerCase() : "";
+          if (
+            flagName &&
+            (flagName.startsWith("--mailbox") ||
+              ["--m", "--ma", "--mai", "--mail", "--mailb", "--mailbo"].includes(flagName))
+          ) {
             return Promise.reject(new Error("Overriding --mailbox-dir is forbidden in aim_mail tool."));
+          }
+          if (flagName && (flagName === "--body-file" || flagName.startsWith("--body-f") || flagName === "--body-")) {
+            return Promise.reject(
+              new Error("--body-file is forbidden in aim_mail tool; pass UTF-8 text directly via --body.")
+            );
+          }
+          if (
+            flagName &&
+            (flagName.startsWith("--operator") ||
+              flagName.startsWith("--no-operator") ||
+              flagName.startsWith("--hop") ||
+              flagName.startsWith("--max-h"))
+          ) {
+            return Promise.reject(new Error(`Flag '${flagName}' is forbidden in aim_mail tool.`));
+          }
+          if (sub === "wait") {
+            if (flagName.startsWith("--time") && flagName !== "--timeout") {
+              return Promise.reject(new Error(`Abbreviated timeout flag '${flagName}' is forbidden; use --timeout.`));
+            }
+            if (token === "--timeout" && idx + 1 < rawArgs.length) {
+              sawTimeout = true;
+              const num = Number(rawArgs[idx + 1]);
+              if (!Number.isFinite(num)) {
+                return Promise.reject(new Error(`Invalid wait --timeout value '${rawArgs[idx + 1]}'.`));
+              }
+              cleanArgs.push("--timeout", String(Math.min(Math.max(0.1, num), MAX_TOOL_WAIT_TIMEOUT_SEC)));
+              idx += 1;
+              continue;
+            }
+            if (token.startsWith("--timeout=")) {
+              sawTimeout = true;
+              const rawVal = token.slice("--timeout=".length);
+              const num = Number(rawVal);
+              if (!Number.isFinite(num)) {
+                return Promise.reject(new Error(`Invalid wait --timeout value '${rawVal}'.`));
+              }
+              cleanArgs.push(`--timeout=${Math.min(Math.max(0.1, num), MAX_TOOL_WAIT_TIMEOUT_SEC)}`);
+              continue;
+            }
           }
           cleanArgs.push(token);
         }
+        if (sub === "wait" && !sawTimeout) {
+          cleanArgs.push("--timeout", "30");
+        }
 
-        const env = { ...process.env, PYTHONIOENCODING: "utf-8" };
+        const env = {
+          ...process.env,
+          PYTHONUTF8: "1",
+          PYTHONIOENCODING: "utf-8",
+          AIM_MAILBOX_PINNED_DIR: mailboxDir,
+        };
         if (pkgSrcRoot) {
           env.PYTHONPATH = env.PYTHONPATH
             ? `${pkgSrcRoot}${path.delimiter}${env.PYTHONPATH}`
             : pkgSrcRoot;
         }
-        const fullArgv = ["-m", "aim_mailbox", "--mailbox-dir", mailboxDir, sub, ...cleanArgs];
+        const fullArgv = ["-X", "utf8", "-m", "aim_mailbox", "--mailbox-dir", mailboxDir, sub, ...cleanArgs];
         return new Promise((resolvePromise, rejectPromise) => {
           execFile(
             pythonExe,
@@ -540,6 +625,7 @@ export async function apply(ctx, config = {}) {
       const target = await resolveOrCreateDshSession(ctx, {
         sessionId: payload?.session_id,
         cwd: payload?.cwd,
+        mailboxDir,
       });
       await ctx.sessionController.commands.prompt(
         {
@@ -549,7 +635,7 @@ export async function apply(ctx, config = {}) {
           content: [{ type: "text", text: promptText }],
         },
         {
-          kind: "user",
+          kind: "aim-mailbox-wake",
           rpcId: randomUUID(),
         }
       );

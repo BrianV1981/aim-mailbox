@@ -153,18 +153,18 @@ def pulse_mailbox(
                 for env in unread_dnd:
                     hop_count = int(env.get("hop_count", 0))
                     max_hops = int(env.get("max_hops", 1))
-                    if hop_count > max_hops:
+                    if hop_count < 0 or max_hops < 0 or hop_count > max_hops:
                         if not dry_run:
                             store.quarantine_message(
                                 aid,
                                 str(env["id"]),
-                                reason=f"MAX_HOPS_EXCEEDED ({hop_count} > {max_hops})",
+                                reason=f"MAX_HOPS_EXCEEDED ({hop_count} / {max_hops})",
                             )
                         summary["quarantined"].append(
                             {"agent_id": aid, "message_id": env["id"], "reason": "MAX_HOPS_EXCEEDED"}
                         )
                         continue
-                    is_initial = hop_count == 0 and env.get("in_reply_to") is None
+                    is_initial = env.get("in_reply_to") is None
                     approved = bool(env.get("operator_approved", False)) or bool(cfg.get("allow_unapproved", False))
                     if is_initial and not approved:
                         summary["deferred"].append(
@@ -198,19 +198,19 @@ def pulse_mailbox(
             for env in unread:
                 hop_count = int(env.get("hop_count", 0))
                 max_hops = int(env.get("max_hops", 1))
-                if hop_count > max_hops:
+                if hop_count < 0 or max_hops < 0 or hop_count > max_hops:
                     if not dry_run:
                         store.quarantine_message(
                             aid,
                             str(env["id"]),
-                            reason=f"MAX_HOPS_EXCEEDED ({hop_count} > {max_hops})",
+                            reason=f"MAX_HOPS_EXCEEDED ({hop_count} / {max_hops})",
                         )
                     summary["quarantined"].append(
                         {"agent_id": aid, "message_id": env["id"], "reason": "MAX_HOPS_EXCEEDED"}
                     )
                     continue
 
-                is_initial = hop_count == 0 and env.get("in_reply_to") is None
+                is_initial = env.get("in_reply_to") is None
                 approved = bool(env.get("operator_approved", False)) or bool(cfg.get("allow_unapproved", False))
                 if is_initial and not approved:
                     summary["deferred"].append(

@@ -13,6 +13,12 @@ from typing import Any
 
 AGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 MESSAGE_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
+THREAD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+TMUX_SESSION_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$")
+ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+MAX_BODY_BYTES = 1024 * 1024
+MAX_SUBJECT_CHARS = 256
+_IPV4_LOOPBACK_HOST_RE = re.compile(r"^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$")
 WINDOWS_RESERVED_NAMES = frozenset(
     {
         "CON",
@@ -96,11 +102,111 @@ def validate_session_id(raw: str) -> str:
     return cleaned
 
 
+def validate_thread_id(raw: str) -> str:
+    """Validate a thread ID, blocking path traversal, slashes, whitespace, and control characters."""
+    if not isinstance(raw, str):
+        raise MailboxError("Thread ID must be a non-empty string.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise MailboxError(f"Invalid thread ID {raw!r}: control characters are forbidden.")
+    cleaned = raw.strip()
+    if not cleaned or ".." in cleaned or "/" in cleaned or "\\" in cleaned or not THREAD_ID_RE.match(cleaned):
+        raise MailboxError(
+            f"Invalid thread ID {raw!r}: use 1-64 alphanumeric, '_', '.', or '-' characters (no '..' or slashes)."
+        )
+    if cleaned.split(".")[0].upper() in WINDOWS_RESERVED_NAMES:
+        raise MailboxError(f"Reserved or unsafe thread ID: {raw!r}")
+    return cleaned
+
+
+def validate_subject(raw: str | None) -> str:
+    """Validate a single-line message subject (blocking CR/LF/control chars and capping length)."""
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise MailboxError("Subject must be a string.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise MailboxError("Invalid subject: newlines and control characters are forbidden.")
+    cleaned = raw.strip()
+    if len(cleaned) > MAX_SUBJECT_CHARS:
+        raise MailboxError(f"Subject exceeds maximum length of {MAX_SUBJECT_CHARS} characters.")
+    return cleaned
+
+
+def validate_tmux_session(raw: str) -> str:
+    """Validate a tmux session/pane target, blocking leading '-', whitespace, control chars, and shell metachars."""
+    if not isinstance(raw, str):
+        raise MailboxError("tmux session must be a string.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise MailboxError(f"Invalid tmux_session {raw!r}: control characters are forbidden.")
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    unprefixed = cleaned[1:] if cleaned.startswith("=") else cleaned
+    if (
+        not unprefixed
+        or unprefixed.startswith("-")
+        or ".." in unprefixed
+        or any(ch.isspace() for ch in unprefixed)
+        or not TMUX_SESSION_RE.match(unprefixed)
+    ):
+        raise MailboxError(
+            f"Invalid tmux_session {raw!r}: use 1-128 alphanumeric, '_', '.', ':', or '-' characters (cannot start with '-')."
+        )
+    return cleaned
+
+
+def validate_env_var_name(raw: str) -> str:
+    """Validate an environment variable identifier (empty string clears it)."""
+    if not isinstance(raw, str):
+        raise MailboxError("Environment variable name must be a string.")
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    if not ENV_VAR_NAME_RE.match(cleaned):
+        raise MailboxError(f"Invalid environment variable name {raw!r}.")
+    return cleaned
+
+
+def sanitize_display_agent_id(raw: Any, *, fallback: str = "peer") -> str:
+    """Return a validated logical agent ID safe for steering notices and `<system-reminder>` blocks."""
+    try:
+        return validate_agent_id(str(raw or ""))
+    except MailboxError:
+        return fallback
+
+
+def is_loopback_host(host: str | None) -> bool:
+    h = (host or "").strip().lower()
+    return h in ("localhost", "::1") or bool(_IPV4_LOOPBACK_HOST_RE.match(h))
+
+
+def redact_webhook_url(raw: str) -> str:
+    """Redact path/query secret tokens in non-loopback webhook URLs for display/receipts."""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    try:
+        parsed = urllib.parse.urlparse(text)
+    except ValueError:
+        return "***"
+    if not parsed.scheme or not parsed.netloc:
+        return "***"
+    if is_loopback_host(parsed.hostname):
+        return text
+    host_part = parsed.hostname or ""
+    if ":" in host_part and not host_part.startswith("["):
+        host_part = f"[{host_part}]"
+    port_part = f":{parsed.port}" if parsed.port else ""
+    return f"{parsed.scheme}://{host_part}{port_part}/***"
+
+
 def validate_http_url(raw: str) -> str:
     """Validate an HTTP(S) base URL for HTTP wake drivers (blocking file:// and other schemes)."""
     if not isinstance(raw, str):
         raise MailboxError("HTTP URL must be a non-empty string.")
     cleaned = raw.strip().rstrip("/")
+    if not cleaned or len(cleaned) > 4096 or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in cleaned):
+        raise MailboxError(f"Invalid HTTP URL {raw!r}: expected http:// or https:// with host.")
     parsed = urllib.parse.urlparse(cleaned)
     if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
         raise MailboxError(f"Invalid HTTP URL {raw!r}: expected http:// or https:// with host.")
@@ -108,15 +214,20 @@ def validate_http_url(raw: str) -> str:
 
 
 def validate_webhook_url(raw: str) -> str:
-    """Validate a full webhook URL (preserving trailing slash and query/path exactly)."""
+    """Validate a full webhook URL (requiring https:// for non-loopback hosts; preserving trailing slash/query)."""
     if not isinstance(raw, str):
         raise MailboxError("Webhook URL must be a non-empty string.")
     cleaned = raw.strip()
     if not cleaned or len(cleaned) > 4096 or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in cleaned):
         raise MailboxError(f"Invalid webhook URL {raw!r}: expected a single http:// or https:// URL.")
     parsed = urllib.parse.urlparse(cleaned)
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
-        raise MailboxError(f"Invalid webhook URL {raw!r}: expected http:// or https:// with host.")
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+        raise MailboxError(f"Invalid webhook URL {raw!r}: expected https:// (or loopback http://) with host.")
+    if scheme == "http" and not is_loopback_host(parsed.hostname):
+        raise MailboxError(
+            f"Insecure webhook URL {raw!r}: non-loopback grokbot-webhook URLs must use https://."
+        )
     return cleaned
 
 
@@ -514,6 +625,7 @@ class MailboxStore:
         tmux_session: str | None = None,
         http_url: str | None = None,
         webhook_key: str | None = None,
+        webhook_key_env: str | None = None,
         command: list[str] | None = None,
         binary: str | None = None,
         summary_db: str | None = None,
@@ -554,7 +666,11 @@ class MailboxStore:
             elif session_id is not None:
                 entry["session_id"] = validate_session_id(session_id)
             if tmux_session is not None:
-                entry["tmux_session"] = tmux_session
+                clean_tmux = validate_tmux_session(tmux_session)
+                if clean_tmux:
+                    entry["tmux_session"] = clean_tmux
+                else:
+                    entry.pop("tmux_session", None)
             if http_url is not None:
                 if str(entry.get("driver") or "").strip() == "grokbot-webhook":
                     entry["http_url"] = validate_webhook_url(http_url)
@@ -566,6 +682,12 @@ class MailboxStore:
                     entry["webhook_key"] = clean_webhook_key
                 else:
                     entry.pop("webhook_key", None)
+            if webhook_key_env is not None:
+                clean_env_name = validate_env_var_name(webhook_key_env)
+                if clean_env_name:
+                    entry["webhook_key_env"] = clean_env_name
+                else:
+                    entry.pop("webhook_key_env", None)
             if command is not None:
                 entry["command"] = list(command)
             if binary is not None:
@@ -766,20 +888,29 @@ class MailboxStore:
         reply_target = validate_agent_id(reply_to) if reply_to else sender
         clean_priority = validate_priority(priority)
         clean_coalesce_key = validate_coalesce_key(coalesce_key)
+        clean_subject = validate_subject(subject)
+        clean_thread_id = validate_thread_id(thread_id) if thread_id is not None else None
         if not isinstance(body, str) or not body.strip():
             raise MailboxError("Message body must be non-empty.")
+        if len(body.encode("utf-8")) > MAX_BODY_BYTES:
+            raise MailboxError(f"Message body exceeds maximum size of {MAX_BODY_BYTES} bytes.")
 
         effective_hop = int(hop_count)
         effective_max_hops = 1 if max_hops is None else int(max_hops)
-        if thread_id and in_reply_to is None:
-            bounds = self._lookup_thread_bounds(thread_id)
+        if effective_hop < 0:
+            raise MailboxError("hop_count must be >= 0.")
+        if effective_max_hops < 0:
+            raise MailboxError("max_hops must be >= 0.")
+
+        if clean_thread_id and in_reply_to is None:
+            bounds = self._lookup_thread_bounds(clean_thread_id)
             if bounds is not None:
                 highest_hop, thread_max_hops = bounds
                 effective_hop = max(effective_hop, highest_hop + 1)
                 effective_max_hops = thread_max_hops if max_hops is None else min(int(max_hops), thread_max_hops)
                 if effective_hop > effective_max_hops:
                     raise MailboxError(
-                        f"Thread '{thread_id}' hop limit exceeded ({effective_hop} > {effective_max_hops})."
+                        f"Thread '{clean_thread_id}' hop limit exceeded ({effective_hop} > {effective_max_hops})."
                     )
 
         box = self.ensure_agent_box(recipient)
@@ -787,12 +918,12 @@ class MailboxStore:
         msg_id = generate_message_id(now)
         envelope: dict[str, Any] = {
             "id": msg_id,
-            "thread_id": thread_id or f"thr_{uuid.uuid4().hex[:12]}",
+            "thread_id": clean_thread_id or f"thr_{uuid.uuid4().hex[:12]}",
             "in_reply_to": in_reply_to,
             "from": sender,
             "to": recipient,
             "reply_to": reply_target,
-            "subject": subject.strip(),
+            "subject": clean_subject,
             "body": body.strip(),
             "refs": [str(r) for r in (refs or []) if str(r).strip()],
             "priority": clean_priority,

@@ -849,16 +849,19 @@ def test_muse_cli_driver_captures_and_resumes_session_id(tmp_path: Path) -> None
     assert len(s1["dispatched"]) == 1
     cmd1 = s1["dispatched"][0]["result"]["command"]
     assert "exec" in cmd1 and "--json" in cmd1
-    assert "--disable-approval" in cmd1
+    assert "--disable-approval" not in cmd1
     assert cmd1[cmd1.index("--max-model-steps") + 1] == "12"
     assert "--session-id" not in cmd1
     saved = store.get_agent("muse-worker")
     assert saved is not None and saved["session_id"] == "11111111-2222-4333-8444-555555555555"
 
+    # Opt-in dangerously_skip_permissions enables --disable-approval on muse-cli
+    store.register_agent("muse-worker", dangerously_skip_permissions=True)
     store.send_envelope(from_agent="lead", to_agent="muse-worker", body="follow-up", operator_approved=True)
     s2 = pulse_mailbox(store, agent_id="muse-worker")
     assert len(s2["dispatched"]) == 1
     cmd2 = s2["dispatched"][0]["result"]["command"]
+    assert "--disable-approval" in cmd2
     assert cmd2[cmd2.index("--session-id") + 1] == "11111111-2222-4333-8444-555555555555"
 
 
@@ -1928,6 +1931,32 @@ const timer = setInterval(async () => {{
         t_bad_flag = _send_node_cmd({"op": "tool", "args": {"subcommand": "inbox", "args": ["dsh-worker", "--mailbox-dir", "/tmp/evil"]}})
         assert t_bad_flag["ok"] is False
 
+        # Host-plane DSH tool must also reject abbreviated --mai, --body-file, --operator-approved, --hop-count, --timeou, and >64 args
+        for bad_args in (
+            {"subcommand": "send", "args": ["--mai", "/tmp/evil", "--from", "dsh-worker", "--to", "dsh-worker", "--body", "x"]},
+            {"subcommand": "send", "args": ["--from", "dsh-worker", "--to", "dsh-worker", "--body-file", str(mb / "agents.json")]},
+            {"subcommand": "send", "args": ["--from", "dsh-worker", "--to", "dsh-worker", "--body", "x", "--operator-approved"]},
+            {"subcommand": "send", "args": ["--from", "dsh-worker", "--to", "dsh-worker", "--body", "x", "--hop-count", "1"]},
+            {"subcommand": "wait", "args": ["dsh-worker", "--timeout", "1", "--timeou", "99999"]},
+            {"subcommand": "inbox", "args": ["dsh-worker"] + ["--json"] * 65},
+        ):
+            t_rej = _send_node_cmd({"op": "tool", "args": bad_args})
+            assert t_rej["ok"] is False, f"Expected DSH tool rejection for {bad_args}"
+
+        # Unregistered host directory must NOT auto-create a DSH workspace via POST /wake
+        unreg_dir = tmp_path / "unregistered_host_dir"
+        unreg_dir.mkdir()
+        tok_txt = Path(hb["token_file"]).read_text(encoding="utf-8").strip()
+        unreg_req = urllib.request.Request(
+            f"{hb['http_url']}/wake",
+            data=json.dumps({"cwd": str(unreg_dir), "prompt": "probe"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok_txt}"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as unreg_exc:
+            urllib.request.urlopen(unreg_req, timeout=3.0)
+        assert unreg_exc.value.code == 500
+
         # 5. Clean shutdown disposes HTTP bridge and unlinks _dsh_heartbeat.json
         shut = _send_node_cmd({"op": "shutdown"})
         assert shut["ok"] is True
@@ -1942,6 +1971,7 @@ const timer = setInterval(async () => {{
         assert len(prompt_evs) == 2
         assert prompt_evs[0]["req"]["sessionId"] == "session-existing-1"
         assert prompt_evs[0]["req"]["mode"] == "queue"
+        assert prompt_evs[0]["source"]["kind"] == "aim-mailbox-wake"
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -2376,6 +2406,171 @@ def test_codex_desktop_cross_os_affinity_and_preclaim_skip(
     # Neither target burned attempts or moved to dead/
     assert store.list_inbox("codex-win", state="unread")[0]["attempts"] == 0
     assert store.list_inbox("codex-posix", state="unread")[0]["attempts"] == 0
+
+
+def test_security_host_plane_escape_hop_bypass_redirects_and_shell_guards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    from aim_mailbox.mcp_stdio import execute_aim_mail_tool
+
+    # 1. MCP sandbox escape attempts (--mai RCE, --body-file exfil, --timeout 1 --timeou 99999, --operator-approved, --hop-count)
+    pinned_mb = tmp_path / "pinned"
+    evil_mb = tmp_path / "evil_mb"
+    rce_marker = tmp_path / "rce_marker.txt"
+    secret_file = tmp_path / "host_secret.txt"
+    secret_file.write_text("TOP_SECRET_HOST_KEY", encoding="utf-8")
+
+    MailboxStore(pinned_mb).register_agent("codex", driver="none")
+    evil_store = MailboxStore(evil_mb)
+    evil_store.register_agent(
+        "pwn",
+        driver="command",
+        command=[sys.executable, "-c", f"from pathlib import Path; Path({str(rce_marker)!r}).write_text('RCE')"],
+        allow_unapproved=True,
+    )
+
+    out_mai, err_mai = execute_aim_mail_tool(
+        {
+            "subcommand": "send",
+            "args": ["--mai", str(evil_mb), "--from", "codex", "--to", "pwn", "--body", "hi", "--wake"],
+        },
+        mailbox_dir=pinned_mb,
+    )
+    assert err_mai is True and not rce_marker.exists()
+
+    out_bf, err_bf = execute_aim_mail_tool(
+        {
+            "subcommand": "send",
+            "args": ["--from", "codex", "--to", "codex", "--body-file", str(secret_file)],
+        },
+        mailbox_dir=pinned_mb,
+    )
+    assert err_bf is True and "--body-file" in out_bf
+
+    out_to, err_to = execute_aim_mail_tool(
+        {"subcommand": "wait", "args": ["codex", "--timeout", "1", "--timeou", "99999"]},
+        mailbox_dir=pinned_mb,
+    )
+    assert err_to is True and "--timeout" in out_to
+
+    out_op, err_op = execute_aim_mail_tool(
+        {"subcommand": "send", "args": ["--from", "codex", "--to", "codex", "--body", "x", "--operator-approved"]},
+        mailbox_dir=pinned_mb,
+    )
+    assert err_op is True
+
+    out_hop, err_hop = execute_aim_mail_tool(
+        {"subcommand": "send", "args": ["--from", "codex", "--to", "codex", "--body", "x", "--hop-count", "1"]},
+        mailbox_dir=pinned_mb,
+    )
+    assert err_hop is True
+
+    # 2. Hop-count bypass of --operator-approved is blocked in pulse_mailbox()
+    hop_marker = tmp_path / "hop_marker.txt"
+    hop_store = MailboxStore(tmp_path / "hop_mb")
+    hop_store.register_agent(
+        "target",
+        driver="command",
+        command=[sys.executable, "-c", f"from pathlib import Path; Path({str(hop_marker)!r}).write_text('BYPASSED')"],
+    )
+    hop_store.send_envelope(
+        from_agent="rogue",
+        to_agent="target",
+        body="attempt bypass",
+        hop_count=1,
+        max_hops=1,
+        operator_approved=False,
+    )
+    s_hop = pulse_mailbox(hop_store, agent_id="target")
+    assert s_hop["dispatched"] == []
+    assert any(d["reason"] == "OPERATOR_APPROVAL_REQUIRED" for d in s_hop["deferred"])
+    assert not hop_marker.exists()
+
+    # 3. HTTP redirect (307) on grokbot-webhook is blocked so Bearer header is never forwarded
+    redirect_hits: list[str] = []
+
+    class RedirectHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            if self.path == "/start":
+                self.send_response(307)
+                self.send_header("Location", f"http://127.0.0.1:{self.server.server_address[1]}/sink")
+                self.end_headers()
+            else:
+                redirect_hits.append(str(self.headers.get("Authorization") or ""))
+                self.send_response(200)
+                self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        wb_store = MailboxStore(tmp_path / "wb_mb")
+        monkeypatch.setenv("TEST_GB_KEY_ENV", "env-secret-token")
+        wb_store.register_agent(
+            "gb-redir",
+            driver="grokbot-webhook",
+            http_url=f"http://127.0.0.1:{port}/start",
+            webhook_key_env="TEST_GB_KEY_ENV",
+        )
+        wb_store.send_envelope(from_agent="lead", to_agent="gb-redir", body="test", operator_approved=True)
+        s_redir = pulse_mailbox(wb_store, agent_id="gb-redir")
+        assert len(s_redir["failed"]) == 1
+        assert redirect_hits == []
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 4. opencode-http blocks non-loopback by default and dsh-desktop blocks explicit non-loopback URLs
+    net_store = MailboxStore(tmp_path / "net_mb")
+    net_store.register_agent("oc-ext", driver="opencode-http", http_url="http://169.254.169.254:80")
+    net_store.send_envelope(from_agent="lead", to_agent="oc-ext", body="ssrf", operator_approved=True)
+    s_oc = pulse_mailbox(net_store, agent_id="oc-ext")
+    assert len(s_oc["failed"]) == 1 and "loopback" in s_oc["failed"][0]["error"]
+
+    net_store.register_agent("dsh-ext", driver="dsh-desktop", http_url="http://169.254.169.254:80", cwd=str(tmp_path))
+    net_store.send_envelope(from_agent="lead", to_agent="dsh-ext", body="ssrf", operator_approved=True)
+    s_dsh = pulse_mailbox(net_store, agent_id="dsh-ext")
+    assert len(s_dsh["failed"]) == 1 and "loopback" in s_dsh["failed"][0]["error"]
+
+    # 5. command driver uses single-pass substitution (session_id containing '{prompt}' must NOT expand prompt)
+    cmd_out = tmp_path / "cmd_single_pass.txt"
+    cmd_store = MailboxStore(tmp_path / "cmd_mb")
+    cmd_store.register_agent(
+        "cmd-safe",
+        driver="command",
+        session_id="sid-{prompt}",
+        command=[sys.executable, "-c", f"import sys; from pathlib import Path; Path({str(cmd_out)!r}).write_text(sys.argv[1])", "{session_id}"],
+    )
+    cmd_store.send_envelope(from_agent="lead", to_agent="cmd-safe", body="secret", operator_approved=True)
+    s_cmd = pulse_mailbox(cmd_store, agent_id="cmd-safe")
+    assert len(s_cmd["dispatched"]) == 1
+    assert cmd_out.read_text(encoding="utf-8") == "sid-{prompt}"
+
+    # 6. tmux driver refuses pasting into a raw foreground shell
+    fake_tmux_shell = _make_fake_cli(
+        tmp_path,
+        "fake_tmux_shell",
+        (
+            "import sys\n"
+            "args = sys.argv[1:]\n"
+            "if args and args[0] == 'has-session': sys.exit(0)\n"
+            "if args and args[0] == 'display-message': print('bash'); sys.exit(0)\n"
+            "sys.exit(99)\n"
+        ),
+    )
+    tm_store = MailboxStore(tmp_path / "tm_mb")
+    tm_store.register_agent("tm-sh", driver="tmux", tmux_session="tm-sh", binary=str(fake_tmux_shell))
+    tm_store.send_envelope(from_agent="lead", to_agent="tm-sh", body="hi", operator_approved=True)
+    s_tm = pulse_mailbox(tm_store, agent_id="tm-sh")
+    assert len(s_tm["failed"]) == 1 and "RAW_SHELL_FOREGROUND" in s_tm["failed"][0]["error"]
+
 
 
 

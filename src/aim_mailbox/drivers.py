@@ -27,8 +27,30 @@ from .store import (
     validate_http_url,
     validate_message_id,
     validate_session_id,
+    validate_webhook_url,
+    redact_webhook_url,
     write_json_atomic,
 )
+
+_MAX_HTTP_RESPONSE_BYTES = 65536
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"HTTP redirect ({code}) blocked for wake driver security",
+            headers,
+            fp,
+        )
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _urlopen_no_redirect(req: urllib.request.Request, *, timeout: float):
+    return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
 
 DRIVER_NAMES = (
     "none",
@@ -144,6 +166,8 @@ def build_tmux_doorbell(
     senders = sorted({validate_agent_id(str(e.get("from") or "peer")) for e in envelopes})
     urgent_tag = " [URGENT]" if any(str(e.get("priority") or "normal").lower() == "urgent" for e in envelopes) else ""
     mb_str = mailbox_dir_override if mailbox_dir_override is not None else str(mailbox_dir)
+    if "$" in mb_str or "`" in mb_str or "\n" in mb_str or "\r" in mb_str:
+        raise MailboxError(f"Unsafe mailbox_dir for tmux doorbell: {mb_str!r}")
     if len(envelopes) == 1:
         msg_id = safe_ids[0]
         sender = senders[0]
@@ -300,6 +324,20 @@ def _validate_dsh_heartbeat_confinement(dsh_hb: dict[str, Any] | None) -> tuple[
             False,
             f"DeepSeek Harness heartbeat token_file {tok_raw!r} ('aim-mailbox-bridge.token') must not be a symlink.",
         )
+    raw_dsh_home = str(dsh_hb.get("dsh_home") or "").strip()
+    if raw_dsh_home:
+        home_local = _translate_local_bridge_path(raw_dsh_home)
+        if os.path.exists(tok_local) and os.path.isdir(home_local):
+            try:
+                real_tok = os.path.realpath(tok_local)
+                real_home = os.path.realpath(home_local)
+                if not Path(real_tok).is_relative_to(Path(real_home)):
+                    return (
+                        False,
+                        f"DeepSeek Harness heartbeat token_file {tok_raw!r} escapes dsh_home {raw_dsh_home!r}.",
+                    )
+            except (OSError, ValueError):
+                return False, f"DeepSeek Harness heartbeat token_file {tok_raw!r} failed confinement check."
     return True, ""
 
 
@@ -1578,6 +1616,9 @@ def _dispatch_wake_inner(
     if driver == "grokbot-webhook":
         webhook_url = str(agent_cfg.get("http_url") or "").strip()
         webhook_key = str(agent_cfg.get("webhook_key") or "").strip()
+        webhook_key_env = str(agent_cfg.get("webhook_key_env") or "").strip()
+        if not webhook_key and webhook_key_env:
+            webhook_key = os.environ.get(webhook_key_env, "").strip()
         if not webhook_url or not webhook_key:
             return {
                 "status": "FAILED",
@@ -1586,17 +1627,19 @@ def _dispatch_wake_inner(
                 "stdout": "",
                 "stderr": (
                     "GROKBOT_WEBHOOK_UNCONFIGURED: register the agent with both "
-                    "`--http-url <routine-webhook-url>` and `--webhook-key <routine-key>`."
+                    "`--http-url <routine-webhook-url>` and `--webhook-key` (or `--webhook-key-env`)."
                 ),
                 "delivered_at": utc_iso(),
             }
+        webhook_url = validate_webhook_url(webhook_url)
+        display_url = redact_webhook_url(webhook_url)
         payload = build_grokbot_webhook_payload(agent_id, envelopes, mailbox_dir, prompt=prompt)
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         if dry_run:
             return {
                 "status": "DRY_RUN",
                 "driver": driver,
-                "command": [webhook_url],
+                "command": [display_url],
                 "delivered_at": utc_iso(),
             }
         try:
@@ -1611,7 +1654,7 @@ def _dispatch_wake_inner(
                     "User-Agent": "aim-mailbox",
                 },
             )
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _urlopen_no_redirect(req, timeout=min(30.0, timeout)) as resp:
                 status_code = int(getattr(resp, "status", None) or resp.getcode())
                 resp_text = resp.read(4096).decode("utf-8", errors="replace")
         except urllib.error.HTTPError as exc:
@@ -1622,7 +1665,7 @@ def _dispatch_wake_inner(
             return {
                 "status": "FAILED",
                 "driver": driver,
-                "command": [webhook_url],
+                "command": [display_url],
                 "returncode": int(exc.code or 1),
                 "stdout": err_body,
                 "stderr": f"Grok Bot webhook HTTP {exc.code}: {err_body[:300] or exc.reason}",
@@ -1633,7 +1676,7 @@ def _dispatch_wake_inner(
             return {
                 "status": "FAILED",
                 "driver": driver,
-                "command": [webhook_url],
+                "command": [display_url],
                 "returncode": 1,
                 "stdout": "",
                 "stderr": f"Grok Bot webhook request failed: {reason}",
@@ -1643,7 +1686,7 @@ def _dispatch_wake_inner(
         return {
             "status": "DELIVERED" if ok else "FAILED",
             "driver": driver,
-            "command": [webhook_url],
+            "command": [display_url],
             "returncode": status_code,
             "stdout": resp_text,
             "stderr": "" if ok else f"Grok Bot webhook returned HTTP {status_code}: {resp_text[:300]}",
@@ -1705,6 +1748,15 @@ def _dispatch_wake_inner(
             }
 
         base_url = validate_http_url(raw_base_url)
+        if not _is_loopback_http_url(base_url):
+            return {
+                "status": "FAILED",
+                "driver": driver,
+                "command": [f"{base_url}/wake"],
+                "returncode": 1,
+                "stderr": f"DeepSeek Harness bridge URL {base_url!r} must target a loopback authority.",
+                "delivered_at": utc_iso(),
+            }
         headers_dsh = {"Content-Type": "application/json"}
         tok_raw = str((dsh_hb or {}).get("token_file") or "").strip() if not explicit_url else ""
         if tok_raw:
@@ -1735,8 +1787,8 @@ def _dispatch_wake_inner(
                 headers=headers_dsh,
                 method="POST",
             )
-            with urllib.request.urlopen(req_dsh, timeout=min(30.0, timeout)) as resp:
-                body_txt = resp.read().decode("utf-8", errors="replace")
+            with _urlopen_no_redirect(req_dsh, timeout=min(30.0, timeout)) as resp:
+                body_txt = resp.read(_MAX_HTTP_RESPONSE_BYTES).decode("utf-8", errors="replace")
                 status_code = resp.status
             parsed_dsh = _extract_json_dict(body_txt) or {}
             returned_sid_raw = str(parsed_dsh.get("session_id") or target_sid or "").strip()
@@ -1896,9 +1948,22 @@ def _dispatch_wake_inner(
 
     if driver == "opencode-http":
         base_url = validate_http_url(str(agent_cfg.get("http_url") or "http://127.0.0.1:4096"))
+        allow_remote_http = os.environ.get("AIM_ALLOW_REMOTE_HTTP", "").strip() == "1"
+        if not _is_loopback_http_url(base_url) and not allow_remote_http:
+            return {
+                "status": "FAILED",
+                "driver": driver,
+                "command": [base_url],
+                "returncode": 1,
+                "stderr": (
+                    f"opencode-http URL {base_url!r} must target a loopback authority "
+                    "(set AIM_ALLOW_REMOTE_HTTP=1 to permit non-loopback OpenCode servers)."
+                ),
+                "delivered_at": utc_iso(),
+            }
         headers = {"Content-Type": "application/json"}
         pwd = os.environ.get("OPENCODE_SERVER_PASSWORD")
-        if pwd is not None:
+        if pwd is not None and _is_loopback_http_url(base_url):
             user = os.environ.get("OPENCODE_SERVER_USERNAME") or "opencode"
             tok = base64.b64encode(f"{user}:{pwd}".encode("utf-8")).decode("ascii")
             headers["Authorization"] = f"Basic {tok}"
@@ -1917,8 +1982,8 @@ def _dispatch_wake_inner(
                     headers=headers,
                     method="POST",
                 )
-                with urllib.request.urlopen(create_req, timeout=min(15.0, timeout)) as resp:
-                    created = json.loads(resp.read().decode("utf-8"))
+                with _urlopen_no_redirect(create_req, timeout=min(15.0, timeout)) as resp:
+                    created = json.loads(resp.read(_MAX_HTTP_RESPONSE_BYTES).decode("utf-8"))
                     raw_created_sid = str(created.get("id") or "").strip()
                 if not raw_created_sid:
                     return {
@@ -1941,8 +2006,8 @@ def _dispatch_wake_inner(
                 headers=headers,
                 method="POST",
             )
-            with urllib.request.urlopen(msg_req, timeout=timeout) as resp:
-                body_text = resp.read().decode("utf-8", errors="replace")
+            with _urlopen_no_redirect(msg_req, timeout=timeout) as resp:
+                body_text = resp.read(_MAX_HTTP_RESPONSE_BYTES).decode("utf-8", errors="replace")
                 status_code = resp.status
             return {
                 "status": "DELIVERED" if 200 <= status_code < 300 else "FAILED",
@@ -2021,7 +2086,10 @@ def _dispatch_wake_inner(
             max_steps = 12
         if max_steps <= 0:
             max_steps = 12
-        cmd = [str(muse_bin), "exec", "--json", "--disable-approval", "--max-model-steps", str(max_steps)]
+        cmd = [str(muse_bin), "exec", "--json"]
+        if agent_cfg.get("dangerously_skip_permissions"):
+            cmd.append("--disable-approval")
+        cmd.extend(["--max-model-steps", str(max_steps)])
         if target_sid:
             cmd.extend(["--session-id", target_sid])
         cmd.append(prompt)
@@ -2211,6 +2279,20 @@ def _dispatch_wake_inner(
                 "stderr": chk.stderr or f"tmux session '{target_session}' not found.",
                 "delivered_at": utc_iso(),
             }
+        pane_chk = _run_capture(
+            [*tmux_prefix, "display-message", "-p", "-t", pane_target, "#{pane_current_command}"],
+            timeout=5,
+        )
+        pane_cmd = (pane_chk.stdout or "").strip().lower()
+        if pane_chk.returncode == 0 and pane_cmd in _SHELL_PANE_CMDS and not agent_cfg.get("allow_shell_paste"):
+            return {
+                "status": "FAILED",
+                "driver": driver,
+                "command": plan[0],
+                "returncode": 2,
+                "stderr": f"RAW_SHELL_FOREGROUND: target tmux pane '{pane_target}' is running raw shell '{pane_cmd}'.",
+                "delivered_at": utc_iso(),
+            }
         _run_capture(plan[1], check=True, timeout=10)
         _run_capture(plan[2], check=True, timeout=10)
         time.sleep(0.15)
@@ -2269,12 +2351,8 @@ def _dispatch_wake_inner(
         "mailbox_dir": str(mailbox_dir),
         "prompt": prompt,
     }
-    cmd = []
-    for part in raw_template:
-        expanded = str(part)
-        for k, v in fmt_vars.items():
-            expanded = expanded.replace("{" + k + "}", v)
-        cmd.append(expanded)
+    _cmd_var_re = re.compile(r"\{(agent|message_id|message_ids|session_id|mailbox_dir|prompt)\}")
+    cmd = [_cmd_var_re.sub(lambda m: fmt_vars[m.group(1)], str(part)) for part in raw_template]
     if dry_run:
         return {"status": "DRY_RUN", "driver": driver, "command": cmd, "delivered_at": utc_iso()}
 
@@ -2461,6 +2539,8 @@ def _probe_tcp_endpoint(http_url: str, timeout: float = 0.2) -> tuple[bool, str]
     parsed = urllib.parse.urlparse(http_url)
     host = parsed.hostname or "127.0.0.1"
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    if not _is_loopback_http_url(f"{parsed.scheme or 'http'}://{host}:{port}"):
+        return False, f"{host}:{port} non-loopback endpoint (probe blocked)"
     try:
         with socket.create_connection((host, port), timeout=timeout):
             return True, f"{host}:{port} reachable"
@@ -2526,7 +2606,10 @@ def inspect_fleet_health(
         if dnd_active:
             totals["dnd"] += 1
 
-        target = cfg.get("session_id") or cfg.get("tmux_session") or cfg.get("http_url")
+        raw_http_url = cfg.get("http_url")
+        if drv == "grokbot-webhook" and raw_http_url:
+            raw_http_url = redact_webhook_url(str(raw_http_url))
+        target = cfg.get("session_id") or cfg.get("tmux_session") or raw_http_url
         if not target and drv in ("agy-desktop-sidecar", "agy-cli", "dsh-desktop", "codex-desktop") and cfg.get("cwd"):
             target = "auto(cwd)"
         target = str(target or "-")
@@ -2655,7 +2738,9 @@ def inspect_fleet_health(
         elif drv == "grokbot-webhook":
             raw_url = str(cfg.get("http_url") or "").strip()
             raw_key = str(cfg.get("webhook_key") or "").strip()
-            if raw_url and raw_key:
+            raw_key_env = str(cfg.get("webhook_key_env") or "").strip()
+            has_key = bool(raw_key or (raw_key_env and os.environ.get(raw_key_env, "").strip()))
+            if raw_url and has_key:
                 presence = "READY"
                 detail = "grokbot webhook configured"
             else:
