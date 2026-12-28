@@ -7,7 +7,7 @@ name = "aim-mailbox"
 version = "0.3.5"
 description = "A-Mail (amail / aim-mail): Zero-daemon, zero-LLM local Maildir post office and cross-OS wake dispatcher for AI coding agents"
 readme = "README.md"
-license = {text = "MIT"}
+license = "MIT"
 requires-python = ">=3.10"
 authors = [
   {name = "Brian Vasquez"}
@@ -25,6 +25,7 @@ classifiers = [
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
 ]
 dependencies = []
 
@@ -44,6 +45,9 @@ Issues = "https://github.com/BrianV1981/aim-mailbox/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+aim_mailbox = ["assets/*.md"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

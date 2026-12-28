@@ -4,6 +4,16 @@ import os
 import sys
 
 _FAST_AGENT_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
 
 
 def try_fast_empty_check(argv: list[str]) -> int | None:
@@ -75,6 +85,8 @@ def try_fast_empty_check(argv: list[str]) -> int | None:
     ):
         return None
     cleaned_agent = cleaned_agent.lower()
+    if cleaned_agent.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES:
+        return None
 
     raw_mb = mb_dir or os.environ.get("AIM_MAILBOX_DIR", "").strip() or os.path.join(os.path.expanduser("~"), ".aim", "mailbox")
     unread_dir = os.path.join(os.path.abspath(os.path.expanduser(raw_mb)), "boxes", cleaned_agent, "unread")

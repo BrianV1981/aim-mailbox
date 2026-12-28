@@ -27,30 +27,56 @@ _CODEX_BLOCK_RE = re.compile(
     re.MULTILINE,
 )
 _CODEX_SECTION_RE = re.compile(
-    r"\n?\[mcp_servers\.aim_mail\][\s\S]*?(?=\n\[|\Z)",
+    r"\r?\n?\[mcp_servers\.aim_mail(?:\.[^\]]+)?\][\s\S]*?(?=\r?\n\[|\Z)",
     re.MULTILINE,
 )
+_CMD_UNSAFE_RE = re.compile(r"[&|<>^%\r\n]")
+
+
+def _to_win_drive_path_if_wsl_mnt(raw_path: str) -> str:
+    m = re.match(r"^/mnt/([A-Za-z])(?:/(.*))?$", raw_path.replace("\\", "/"))
+    if not m:
+        return raw_path
+    rest = (m.group(2) or "").replace("/", "\\")
+    return f"{m.group(1).upper()}:\\{rest}"
 
 
 def _resolve_aim_bin(aim_bin: str | None = None) -> str:
     if aim_bin:
         return aim_bin
     repo_root = Path(__file__).resolve().parent.parent.parent
+    exe_dir = Path(sys.executable).resolve().parent
     if os.name == "nt":
+        for cand_dir in (exe_dir, exe_dir / "Scripts"):
+            for name in ("amail.exe", "aim-mail.exe"):
+                native_exe = cand_dir / name
+                if native_exe.is_file():
+                    return str(native_exe)
+        for name in ("amail.exe", "aim-mail.exe", "amail", "aim-mail"):
+            found = shutil.which(name)
+            if found and not found.lower().endswith(".cmd"):
+                return found
         for name in ("amail.cmd", "aim-mail.cmd"):
             win_shim = repo_root / "bin" / name
             if win_shim.is_file():
                 return str(win_shim)
+        return shutil.which("amail") or shutil.which("aim-mail") or "amail"
     else:
         for name in ("amail", "aim-mail"):
             posix_shim = repo_root / "bin" / name
             if posix_shim.is_file():
                 return str(posix_shim)
-    return shutil.which("amail") or shutil.which("aim-mail") or "aim-mail"
+        for name in ("amail", "aim-mail"):
+            sibling = exe_dir / name
+            if sibling.is_file():
+                return str(sibling)
+    return shutil.which("amail") or shutil.which("aim-mail") or "amail"
 
 
-def _quote_cmd_part(part: str) -> str:
+def _quote_cmd_part(part: str, *, for_cmd_batch: bool = False) -> str:
     if os.name == "nt":
+        if for_cmd_batch and _CMD_UNSAFE_RE.search(part):
+            raise MailboxError(f"Unsafe cmd.exe metacharacter in Windows hook argument: {part!r}")
         return subprocess.list2cmdline([part])
     return shlex.quote(part)
 
@@ -61,12 +87,13 @@ def build_check_command(
     mailbox_dir: Path | None = None,
     hook_format: str | None = None,
     aim_bin: str | None = None,
+    for_cmd_batch: bool = False,
 ) -> str:
     aid = validate_agent_id(agent_id)
     bin_path = _resolve_aim_bin(aim_bin)
-    parts = [_quote_cmd_part(bin_path)]
+    parts = [_quote_cmd_part(bin_path, for_cmd_batch=for_cmd_batch)]
     if mailbox_dir is not None:
-        parts.extend(["--mailbox-dir", _quote_cmd_part(str(mailbox_dir))])
+        parts.extend(["--mailbox-dir", _quote_cmd_part(str(mailbox_dir), for_cmd_batch=for_cmd_batch)])
     parts.extend(["check", aid, "--inject", "--quiet"])
     if hook_format and hook_format != "text":
         parts.extend(["--format", hook_format])
@@ -148,14 +175,30 @@ def _build_codex_mcp_block(
     mailbox_dir: Path | None = None,
     python_exe: str | None = None,
     mcp_script_path: Path | None = None,
+    target_windows: bool = False,
 ) -> str:
     py_cmd = str(python_exe or sys.executable)
-    script_path = str(mcp_script_path or (Path(__file__).resolve().parent / "mcp_stdio.py"))
     mb_str = str(resolve_mailbox_dir(mailbox_dir))
-    args_toml = ", ".join(
-        json.dumps(item)
-        for item in (script_path, "--mailbox-dir", mb_str, "--default-agent", agent_id)
-    )
+    if target_windows:
+        mb_str = _to_win_drive_path_if_wsl_mnt(mb_str)
+    if mcp_script_path is not None:
+        script_str = _to_win_drive_path_if_wsl_mnt(str(mcp_script_path)) if target_windows else str(mcp_script_path)
+        argv_items = (script_str, "--mailbox-dir", mb_str, "--default-agent", agent_id)
+        extra_env_block = ""
+    else:
+        argv_items = ("-m", "aim_mailbox.mcp_stdio", "--mailbox-dir", mb_str, "--default-agent", agent_id)
+        pkg_src = Path(__file__).resolve().parent.parent
+        pkg_src_str = str(pkg_src)
+        is_site = "site-packages" in pkg_src.parts or "dist-packages" in pkg_src.parts
+        if not is_site:
+            env_pp = _to_win_drive_path_if_wsl_mnt(pkg_src_str) if target_windows else pkg_src_str
+            extra_env_block = (
+                "\n[mcp_servers.aim_mail.env]\n"
+                f"PYTHONPATH = {json.dumps(env_pp)}\n"
+            )
+        else:
+            extra_env_block = ""
+    args_toml = ", ".join(json.dumps(item) for item in argv_items)
     return (
         f"{_CODEX_MCP_BEGIN}\n"
         "[mcp_servers.aim_mail]\n"
@@ -163,6 +206,7 @@ def _build_codex_mcp_block(
         f"args = [{args_toml}]\n"
         "startup_timeout_sec = 15\n"
         'default_tools_approval_mode = "approve"\n'
+        f"{extra_env_block}"
         f"{_CODEX_MCP_END}\n"
     )
 
@@ -274,11 +318,19 @@ def install_hooks(
             raise MailboxError(f"Unsafe Codex config.toml path {cfg_toml_path}: escapes {base_dir}.")
         existing_toml = cfg_toml_path.read_text(encoding="utf-8") if cfg_toml_path.is_file() else ""
         stripped_toml, _ = _strip_codex_mcp_sections(existing_toml)
+        target_windows = str(resolved_base).startswith("/mnt/") or (
+            python_exe is not None and bool(re.match(r"^[A-Za-z]:[\\/]", str(python_exe)))
+        )
+        if target_windows and python_exe is None and str(sys.executable).startswith("/"):
+            warnings.append(
+                "Target Codex config is under /mnt/<drive> while Python executable is POSIX; pass a Windows Python path for Windows Codex Desktop."
+            )
         mcp_block = _build_codex_mcp_block(
             aid,
             mailbox_dir=mailbox_dir,
             python_exe=python_exe,
             mcp_script_path=mcp_script_path,
+            target_windows=target_windows,
         )
         prefix_toml = stripped_toml.rstrip()
         next_toml = f"{prefix_toml}\n\n{mcp_block}" if prefix_toml else mcp_block
@@ -321,7 +373,7 @@ def install_hooks(
         cmd_preview = cmd_str
 
     else:
-        cmd_str = build_check_command(aid, mailbox_dir=mailbox_dir, aim_bin=aim_bin)
+        cmd_str = build_check_command(aid, mailbox_dir=mailbox_dir, aim_bin=aim_bin, for_cmd_batch=(os.name == "nt"))
         mode = "generic_fallback" if h_name == "opencode" else "generic"
         if h_name == "opencode":
             warnings.append(

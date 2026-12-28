@@ -123,14 +123,15 @@ def build_wake_prompt(
             f"from {senders} (id: {ids}). "
             f"On the local computer, run `amail inbox {safe_agent} --state active` and "
             f"`amail read {safe_agent} {first_id}`, process each authorized task, "
-            f"and reply/acknowledge with `amail reply {safe_agent} <id> --body \"...\"` or `amail ack {safe_agent} <id>`."
+            f"and reply/acknowledge with `amail reply {safe_agent} {first_id} --body '...'` or `amail ack {safe_agent} {first_id}`."
         )
+    first_id = safe_ids[0]
     return (
         f"[AIM-MAILBOX WAKEUP]{urgent_tag} Agent '{safe_agent}' has {count} pending message(s) "
         f"from {senders} (id: {ids}). "
-        f"Run `aim-mail --mailbox-dir \"{mailbox_dir}\" inbox {safe_agent} --state active`, "
-        f"read each message (`aim-mail read {safe_agent} <id>`), complete authorized tasks, "
-        f"and acknowledge (`aim-mail reply` or `aim-mail ack {safe_agent} <id>`)."
+        f"Run `aim-mail --mailbox-dir '{mailbox_dir}' inbox {safe_agent} --state active`, "
+        f"read each message (`aim-mail read {safe_agent} {first_id}`), complete authorized tasks, "
+        f"and acknowledge (`aim-mail reply` or `aim-mail ack {safe_agent} {first_id}`)."
     )
 
 
@@ -2142,7 +2143,19 @@ def _dispatch_wake_inner(
         }
 
     if driver == "muse-cli":
-        muse_bin = agent_cfg.get("binary") or shutil.which("muse") or "muse"
+        muse_bin = str(agent_cfg.get("binary") or shutil.which("muse") or "muse")
+        if os.name == "nt" and muse_bin.lower().endswith(".cmd") and os.path.isfile(muse_bin):
+            muse_dir = os.path.dirname(muse_bin)
+            try:
+                sib_exes = sorted(
+                    os.path.join(muse_dir, e.name)
+                    for e in os.scandir(muse_dir)
+                    if e.is_file() and e.name.lower().startswith("muse-bin-") and e.name.lower().endswith(".exe")
+                )
+                if sib_exes:
+                    muse_bin = sib_exes[-1]
+            except OSError:
+                pass
         resolved_dynamically = False
         target_sid = session_id
         if not target_sid and cwd:
@@ -2472,6 +2485,15 @@ def install_agy_sidecar(
 
     py_bin = python_exe or sys.executable
     pkg_src_root = str(Path(__file__).resolve().parent.parent)
+    mb_str = str(mailbox_dir)
+    target_windows = str(cfg_root).startswith("/mnt/") or bool(re.match(r"^[A-Za-z]:[\\/]", str(py_bin)))
+    if target_windows:
+        m_mb = re.match(r"^/mnt/([A-Za-z])(?:/(.*))?$", mb_str.replace("\\", "/"))
+        if m_mb:
+            mb_str = f"{m_mb.group(1).upper()}:\\{(m_mb.group(2) or '').replace('/', chr(92))}"
+        m_pkg = re.match(r"^/mnt/([A-Za-z])(?:/(.*))?$", pkg_src_root.replace("\\", "/"))
+        if m_pkg:
+            pkg_src_root = f"{m_pkg.group(1).upper()}:\\{(m_pkg.group(2) or '').replace('/', chr(92))}"
 
     runner_code = (
         "import sys\n"
@@ -2480,7 +2502,7 @@ def install_agy_sidecar(
         "    sys.path.insert(0, pkg_src)\n"
         "from aim_mailbox.cli import main\n"
         "if __name__ == '__main__':\n"
-        f"    raise SystemExit(main(['--mailbox-dir', {str(mailbox_dir)!r}, 'watch', '--interval', {str(interval)!r}]))\n"
+        f"    raise SystemExit(main(['--mailbox-dir', {mb_str!r}, 'watch', '--interval', {str(interval)!r}]))\n"
     )
     runner_path = sidecar_dir / "sidecar_runner.py"
     write_text_atomic(runner_path, runner_code, mode=0o600, newline="\n")

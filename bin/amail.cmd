@@ -11,17 +11,19 @@ if defined PYTHONPATH (
     set "PYTHONPATH=%REPO_ROOT%\src"
 )
 
-where python >nul 2>nul
-if errorlevel 1 goto try_py
-python -X utf8 -S "%REPO_ROOT%\src\aim_mailbox\__main__.py" %*
-exit /b %ERRORLEVEL%
-
-:try_py
 where py >nul 2>nul
-if errorlevel 1 goto no_python
-py -3 -X utf8 -S "%REPO_ROOT%\src\aim_mailbox\__main__.py" %*
-exit /b %ERRORLEVEL%
+if not errorlevel 1 goto use_py
 
-:no_python
+for /f "delims=" %%P in ('where python 2^>nul') do (
+    echo "%%P" | findstr /I /C:"\Microsoft\WindowsApps\python.exe" >nul
+    if errorlevel 1 (
+        "%%P" -X utf8 -S "%REPO_ROOT%\src\aim_mailbox\__main__.py" %*
+        exit /b %ERRORLEVEL%
+    )
+)
 echo [ERROR] Python 3.10+ is required on PATH. 1>&2
 exit /b 1
+
+:use_py
+py -3 -X utf8 -S "%REPO_ROOT%\src\aim_mailbox\__main__.py" %*
+exit /b %ERRORLEVEL%

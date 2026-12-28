@@ -503,7 +503,38 @@ def _read_stdin_json_nonblocking() -> dict[str, Any]:
     if sys.stdin is None or sys.stdin.isatty():
         return {}
     try:
-        raw = sys.stdin.read()
+        fd = sys.stdin.fileno()
+    except Exception:
+        return {}
+    try:
+        if os.name != "nt":
+            import select
+
+            ready, _, _ = select.select([fd], [], [], 0.05)
+            if not ready:
+                return {}
+            chunks: list[bytes] = []
+            total = 0
+            while total < 65536:
+                r, _, _ = select.select([fd], [], [], 0.02)
+                if not r:
+                    break
+                piece = os.read(fd, 4096)
+                if not piece:
+                    break
+                chunks.append(piece)
+                total += len(piece)
+            raw = b"".join(chunks).decode("utf-8", errors="replace")
+        else:
+            import ctypes
+            import msvcrt
+
+            handle = msvcrt.get_osfhandle(fd)
+            avail = ctypes.c_ulong(0)
+            ok = ctypes.windll.kernel32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(avail), None)
+            if not ok or avail.value == 0:
+                return {}
+            raw = os.read(fd, min(int(avail.value), 65536)).decode("utf-8", errors="replace")
         if raw and raw.strip():
             parsed = json.loads(raw)
             if isinstance(parsed, dict):

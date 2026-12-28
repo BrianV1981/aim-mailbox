@@ -833,6 +833,14 @@ def _merge_cordis_patch_yaml(existing_yaml: str, patch_block: str) -> str:
 
 
 def _load_canonical_skill_markdown() -> str:
+    try:
+        from importlib import resources as _ilr
+
+        bundled = _ilr.files("aim_mailbox").joinpath("assets", "SKILL.md")
+        if bundled.is_file():
+            return bundled.read_text(encoding="utf-8")
+    except Exception:
+        pass
     repo_skill = Path(__file__).resolve().parent.parent.parent / "skills" / "aim-mail" / "SKILL.md"
     if repo_skill.is_file():
         return repo_skill.read_text(encoding="utf-8")

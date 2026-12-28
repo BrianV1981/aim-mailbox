@@ -1207,7 +1207,7 @@ def test_cli_codex_install_hooks_mcp_config_and_auto_cwd_e2e(tmp_path: Path) -> 
     assert "[mcp_servers.search_lancedb]" in patched_toml
     assert patched_toml.count("[mcp_servers.aim_mail]") == 1
     assert 'default_tools_approval_mode = "approve"' in patched_toml
-    assert "mcp_stdio.py" in patched_toml
+    assert "aim_mailbox.mcp_stdio" in patched_toml
 
     # 3. Registering codex-desktop with --cwd displays target=auto(cwd)
     ws_dir = tmp_path / "codex_proj"
@@ -1232,7 +1232,7 @@ def test_cli_codex_install_hooks_mcp_config_and_auto_cwd_e2e(tmp_path: Path) -> 
     assert json.loads(r_un.stdout)["uninstalled"] is True
     after_toml = cfg_toml.read_text(encoding="utf-8")
     assert "[mcp_servers.aim_mail]" not in after_toml
-    assert "mcp_stdio.py" not in after_toml
+    assert "aim_mailbox.mcp_stdio" not in after_toml
     assert 'model = "gpt-5.6-luna"' in after_toml
     assert "[mcp_servers.search_lancedb]" in after_toml
 
@@ -1424,19 +1424,22 @@ def test_body_file_validation_and_size_cap(tmp_path: Path) -> None:
 
 
 def test_launcher_shims_enforce_utf8_and_windows_ps1_preserves_payload(tmp_path: Path) -> None:
-    for name in ("amail.cmd", "aim-mail.cmd"):
-        txt = (REPO_ROOT / "bin" / name).read_text(encoding="utf-8")
-        assert "-X utf8" in txt
-        assert "PYTHONUTF8=1" in txt
-        assert "PYTHONIOENCODING=utf-8" in txt
-    for name in ("amail.ps1", "aim-mail.ps1"):
-        txt = (REPO_ROOT / "bin" / name).read_text(encoding="utf-8")
-        assert "-X utf8" in txt
-        assert "@args" in txt
-        assert "PYTHONUTF8" in txt
-    for name in ("amail", "aim-mail"):
-        txt = (REPO_ROOT / "bin" / name).read_text(encoding="utf-8")
-        assert "-X utf8 -S" in txt
+    amail_cmd = (REPO_ROOT / "bin" / "amail.cmd").read_text(encoding="utf-8")
+    assert "-X utf8" in amail_cmd
+    assert "PYTHONUTF8=1" in amail_cmd
+    assert "PYTHONIOENCODING=utf-8" in amail_cmd
+    assert "amail.cmd" in (REPO_ROOT / "bin" / "aim-mail.cmd").read_text(encoding="utf-8")
+
+    amail_ps1 = (REPO_ROOT / "bin" / "amail.ps1").read_text(encoding="utf-8")
+    assert "-X utf8" in amail_ps1
+    assert "@args" in amail_ps1
+    assert "PYTHONUTF8" in amail_ps1
+    assert "ExpectingInput" in amail_ps1
+    assert "amail.ps1" in (REPO_ROOT / "bin" / "aim-mail.ps1").read_text(encoding="utf-8")
+
+    amail_sh = (REPO_ROOT / "bin" / "amail").read_text(encoding="utf-8")
+    assert "-X utf8 -S" in amail_sh
+    assert "amail" in (REPO_ROOT / "bin" / "aim-mail").read_text(encoding="utf-8")
 
     if os.name != "nt":
         return
@@ -1545,5 +1548,119 @@ def test_cli_security_allow_abbrev_false_body_file_s_isreg_and_check_sanitizatio
     assert r_chk.returncode == 0
     assert "</system-reminder>" not in r_chk.stdout
     assert "from peer" in r_chk.stdout
+
+
+def test_packaging_lazy_init_fast_path_pipe_nonblocking_and_mcp_subprocess(tmp_path: Path) -> None:
+    from aim_mailbox._fast_check import try_fast_empty_check
+    from aim_mailbox.drivers import build_wake_prompt
+    from aim_mailbox.dsh_plugin import _load_canonical_skill_markdown
+
+    # 1. Lazy __init__.py does NOT eagerly import drivers, dsh_plugin, store, or sqlite3
+    probe_code = (
+        "import sys; sys.path.insert(0, 'src'); "
+        "import aim_mailbox.cli; "
+        "loaded = [m for m in ('aim_mailbox.drivers', 'aim_mailbox.dsh_plugin', 'aim_mailbox.store', 'sqlite3', 'urllib.request') if m in sys.modules]; "
+        "print(','.join(loaded))"
+    )
+    r_lazy = subprocess.run(
+        [sys.executable, "-S", "-c", probe_code],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert r_lazy.stdout.strip() == ""
+
+    # 2. _fast_check rejects Windows reserved device names (CON, NUL) -> full CLI raises MailboxError (rc=1)
+    assert try_fast_empty_check(["--mailbox-dir", str(tmp_path / "mb"), "check", "CON", "--inject", "--quiet"]) is None
+    r_con = _run_cli("--mailbox-dir", str(tmp_path / "mb"), "check", "CON", "--inject", "--quiet")
+    assert r_con.returncode == 1
+
+    # 3. Bundled SKILL.md matches canonical skills/aim-mail/SKILL.md byte-for-byte
+    canonical_skill = (REPO_ROOT / "skills" / "aim-mail" / "SKILL.md").read_text(encoding="utf-8")
+    bundled_skill = (REPO_ROOT / "src" / "aim_mailbox" / "assets" / "SKILL.md").read_text(encoding="utf-8")
+    assert bundled_skill == canonical_skill
+    assert _load_canonical_skill_markdown() == canonical_skill
+
+    # 4. build_wake_prompt() default template has zero embedded double quotes or angle brackets (.cmd safe)
+    wp = build_wake_prompt(
+        "worker",
+        [{"id": "20261228T000000000000Z_12345678", "from": "lead"}],
+        tmp_path / "Alice & Bob" / ".aim" / "mailbox",
+    )
+    assert '"' not in wp and "<" not in wp and ">" not in wp
+
+    # 5. agy-stop hook with open non-TTY stdin pipe does NOT hang
+    mb = str(tmp_path / "pipe_mb")
+    assert _run_cli("--mailbox-dir", mb, "send", "--from", "a", "--to", "b", "--body", "hi").returncode == 0
+    env_sub = os.environ.copy()
+    env_sub["PYTHONPATH"] = str(REPO_ROOT / "src")
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "aim_mailbox", "--mailbox-dir", mb, "check", "b", "--inject", "--quiet", "--format", "agy-stop"],
+        cwd=str(REPO_ROOT),
+        env=env_sub,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        # Intentionally leave proc.stdin OPEN (do not close) and verify timely exit
+        proc.wait(timeout=3.0)
+        assert proc.returncode == 0
+        out_stop = proc.stdout.read() if proc.stdout else ""
+        assert '"decision": "continue"' in out_stop
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        if proc.stdin:
+            proc.stdin.close()
+
+    # 6. Live subprocess E2E of `python -m aim_mailbox.mcp_stdio`
+    mcp_proc = subprocess.Popen(
+        [sys.executable, "-m", "aim_mailbox.mcp_stdio", "--mailbox-dir", mb, "--default-agent", "b"],
+        cwd=str(REPO_ROOT),
+        env=env_sub,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        req = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}) + "\n"
+        out_b, err_b = mcp_proc.communicate(req.encode("utf-8"), timeout=5.0)
+        assert mcp_proc.returncode == 0, err_b.decode("utf-8", errors="replace")
+        assert json.loads(out_b.decode("utf-8").strip())["id"] == 1
+    finally:
+        if mcp_proc.poll() is None:
+            mcp_proc.kill()
+
+    # 7. POSIX bin/amail fast-path expands ~ in AIM_MAILBOX_DIR and handles --format agy-inject
+    if os.name != "nt":
+        fake_home = tmp_path / "fake_home"
+        tilde_mb = fake_home / ".aim" / "mailbox"
+        assert _run_cli("--mailbox-dir", str(tilde_mb), "send", "--from", "a", "--to", "worker", "--body", "unread").returncode == 0
+        env_tilde = os.environ.copy()
+        env_tilde["HOME"] = str(fake_home)
+        env_tilde["AIM_MAILBOX_DIR"] = "~/.aim/mailbox"
+        r_tilde = subprocess.run(
+            [str(REPO_ROOT / "bin" / "amail"), "check", "worker", "--inject", "--quiet"],
+            env=env_tilde,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert r_tilde.returncode == 0
+        assert "1 unread message" in r_tilde.stdout
+
+        r_agy_fast = subprocess.run(
+            [str(REPO_ROOT / "bin" / "amail"), "--mailbox-dir", str(tilde_mb), "check", "empty-agent", "--inject", "--quiet", "--format", "agy-inject"],
+            env=env_tilde,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert r_agy_fast.returncode == 0
+        assert r_agy_fast.stdout.strip() == "{}"
+
 
 

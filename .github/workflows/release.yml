@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 jobs:
-  build:
+  test:
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -20,7 +20,25 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Verify tag matches package version
+      - name: Install and run full test suite
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+          python -m pytest tests/ -v -W error::DeprecationWarning
+
+  build:
+    needs: [test]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Verify tag matches package version and CHANGELOG
         run: |
           python - <<'PY'
           import os, pathlib, re, tomllib
@@ -31,6 +49,7 @@ jobs:
           init_txt = pathlib.Path("src/aim_mailbox/__init__.py").read_text(encoding="utf-8")
           m = re.search(r'^__version__\s*=\s*"([^"]+)"', init_txt, re.MULTILINE)
           init_version = m.group(1) if m else ""
+          changelog_txt = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
 
           tag = os.environ["GITHUB_REF_NAME"]
           if tag != f"v{version}":
@@ -39,6 +58,8 @@ jobs:
               raise SystemExit(f"VERSION file {file_version!r} does not match pyproject version {version!r}")
           if init_version != version:
               raise SystemExit(f"__init__.__version__ {init_version!r} does not match pyproject version {version!r}")
+          if f"## [{version}]" not in changelog_txt:
+              raise SystemExit(f"CHANGELOG.md is missing dated release section '## [{version}]'")
           print(f"Releasing {tag}")
           PY
 
@@ -52,13 +73,17 @@ jobs:
           python -m pip install --upgrade twine
           python -m twine check dist/*
 
-      - name: Smoke clean-venv wheel install and CLI entrypoints
+      - name: Smoke clean-venv wheel install and functional CLI outside repo root
         run: |
           python -m venv /tmp/aim-mailbox-release-venv
           /tmp/aim-mailbox-release-venv/bin/pip install dist/aim_mailbox-*.whl
+          cd /tmp
           /tmp/aim-mailbox-release-venv/bin/amail --help >/dev/null
           /tmp/aim-mailbox-release-venv/bin/aim-mail --help >/dev/null
           /tmp/aim-mailbox-release-venv/bin/amail --version
+          /tmp/aim-mailbox-release-venv/bin/amail --mailbox-dir /tmp/aim-rel-mb send --from a --to b --body "release smoke" --json >/dev/null
+          /tmp/aim-mailbox-release-venv/bin/amail --mailbox-dir /tmp/aim-rel-mb install-hooks --harness dsh --config-dir /tmp/aim-rel-dsh --agent b --json >/dev/null
+          grep -q "amail agents --check" /tmp/aim-rel-dsh/skills/aim-mail/SKILL.md
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -67,7 +92,7 @@ jobs:
           path: dist/*
 
   publish:
-    needs: build
+    needs: [test, build]
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -87,7 +112,7 @@ jobs:
           packages-dir: dist
 
   github-release:
-    needs: [build, publish]
+    needs: [test, build, publish]
     runs-on: ubuntu-latest
     permissions:
       contents: write

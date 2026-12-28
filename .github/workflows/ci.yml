@@ -10,12 +10,25 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
 jobs:
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            python-version: '3.10'
+          - os: ubuntu-latest
+            python-version: '3.12'
+          - os: ubuntu-latest
+            python-version: '3.13'
+          - os: windows-latest
+            python-version: '3.12'
+          - os: macos-latest
+            python-version: '3.12'
     runs-on: ${{ matrix.os }}
     steps:
       - name: Check out repository
@@ -24,21 +37,27 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: ${{ matrix.python-version }}
 
       - name: Install package and pytest
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]"
 
-      - name: Verify zero-install shims & CLI (Linux)
-        if: runner.os == 'Linux'
+      - name: Verify zero-install shims, syntax & CLI (POSIX)
+        if: runner.os != 'Windows'
         run: |
+          bash -n bin/amail bin/aim-mail
           ./bin/aim-mail --version
           ./bin/amail --version
           ./bin/amail describe
           amail --help
           aim-mail --help
+
+      - name: Verify embedded DSH plugin JS syntax
+        if: runner.os == 'Linux' && matrix.python-version == '3.12'
+        run: |
+          python -c "import sys; sys.path.insert(0, 'src'); from aim_mailbox.dsh_plugin import _DSH_PLUGIN_INDEX_JS; print(_DSH_PLUGIN_INDEX_JS)" | node --input-type=module --check
 
       - name: Verify zero-install shims & CLI (Windows PowerShell & CMD)
         if: runner.os == 'Windows'
@@ -53,11 +72,11 @@ jobs:
           aim-mail --help
 
       - name: Verify public repo path & email redaction
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.python-version == '3.12'
         run: |
           python -c '
           import pathlib, re, subprocess, sys
-          pat = re.compile(r"(/home/(?!<|\.\.\.)[a-zA-Z0-9_-]+|C:\\+Users\\+(?!<|%)[a-zA-Z0-9_-]+|/mnt/[a-zA-Z]/Users/(?!<)[a-zA-Z0-9_-]+|[A-Za-z0-9._%+-]+@gmail\.com)")
+          pat = re.compile(r"(/home/(?!<|\.\.\.)[a-zA-Z0-9_-]+|/Users/(?!<|\.\.\.)[a-zA-Z0-9_-]+|[A-Za-z]:[\\/]+Users[\\/]+(?!<|%)[a-zA-Z0-9_-]+|file:///[^\"'\''\s]*Users/(?!<)[a-zA-Z0-9_-]+|/mnt/[a-zA-Z]/Users/(?!<)[a-zA-Z0-9_-]+|[A-Za-z0-9._%+-]+@gmail\.com)")
           files = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
           bad = [f for f in files if pathlib.Path(f).is_file() and pat.search(pathlib.Path(f).read_text(encoding="utf-8", errors="ignore"))]
           if bad:
@@ -67,3 +86,17 @@ jobs:
       - name: Run Pytest Suite
         run: |
           python -m pytest tests/ -v -W error::DeprecationWarning
+
+      - name: Smoke clean-wheel install outside repo root
+        if: runner.os == 'Linux' && matrix.python-version == '3.12'
+        run: |
+          python -m pip install build
+          python -m build --wheel --outdir /tmp/aim-mailbox-wheel
+          python -m venv /tmp/aim-mailbox-wheel-venv
+          /tmp/aim-mailbox-wheel-venv/bin/pip install /tmp/aim-mailbox-wheel/aim_mailbox-*.whl
+          cd /tmp
+          /tmp/aim-mailbox-wheel-venv/bin/amail --version
+          /tmp/aim-mailbox-wheel-venv/bin/amail --mailbox-dir /tmp/aim-wheel-mb send --from a --to b --body "wheel ok" --json >/dev/null
+          /tmp/aim-mailbox-wheel-venv/bin/amail --mailbox-dir /tmp/aim-wheel-mb install-hooks --harness dsh --config-dir /tmp/aim-wheel-dsh --agent b --json >/dev/null
+          test -f /tmp/aim-wheel-dsh/skills/aim-mail/SKILL.md
+          grep -q "amail agents --check" /tmp/aim-wheel-dsh/skills/aim-mail/SKILL.md

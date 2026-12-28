@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Ultra-fast (<2ms) empty-inbox fast-path for turn-boundary `check <agent> --inject --quiet`
+# Ultra-fast (<2ms) empty-inbox fast-path for turn-boundary `check <agent> --inject --quiet [--format ...]`
 _aim_fast_empty_check() {
-    local saw_check=0 inject=0 quiet=0 agent="" mb="${AIM_MAILBOX_DIR:-}" expect_mb=0
+    local saw_check=0 inject=0 quiet=0 agent="" fmt="text" mb="${AIM_MAILBOX_DIR:-}" expect_mb=0 expect_fmt=0
     local arg
     for arg in "$@"; do
         if [ "$expect_mb" -eq 1 ]; then
             mb="$arg"
             expect_mb=0
+            continue
+        fi
+        if [ "$expect_fmt" -eq 1 ]; then
+            fmt="$arg"
+            expect_fmt=0
             continue
         fi
         case "$arg" in
@@ -23,6 +28,12 @@ _aim_fast_empty_check() {
             --quiet)
                 if [ "$saw_check" -eq 1 ]; then quiet=1; else return 1; fi
                 ;;
+            --format)
+                if [ "$saw_check" -eq 1 ]; then expect_fmt=1; else return 1; fi
+                ;;
+            --format=*)
+                if [ "$saw_check" -eq 1 ]; then fmt="${arg#--format=}"; else return 1; fi
+                ;;
             -*) return 1 ;;
             *)
                 if [ "$saw_check" -eq 1 ] && [ -z "$agent" ]; then
@@ -33,22 +44,43 @@ _aim_fast_empty_check() {
                 ;;
         esac
     done
-    [ "$expect_mb" -eq 0 ] && [ "$saw_check" -eq 1 ] && [ "$inject" -eq 1 ] && [ "$quiet" -eq 1 ] || return 1
-    [ -n "$agent" ] && [ "${#agent}" -le 64 ] || return 1
-    case "$agent" in
-        [a-z0-9]*) ;;
+    [ "$expect_mb" -eq 0 ] && [ "$expect_fmt" -eq 0 ] && [ "$saw_check" -eq 1 ] && [ "$inject" -eq 1 ] && [ "$quiet" -eq 1 ] || return 1
+    case "$fmt" in
+        text|agy-inject|agy-stop) ;;
         *) return 1 ;;
     esac
+    [ -n "$agent" ] && [ "${#agent}" -le 64 ] || return 1
+    # Force ASCII C collation so uppercase letters never match [a-z] on macOS bash 3.2
+    local old_lc="${LC_ALL-}"
+    LC_ALL=C
+    local valid_id=1
     case "$agent" in
-        *..*|*[!a-z0-9_.-]*) return 1 ;;
+        [a-z0-9]*) ;;
+        *) valid_id=0 ;;
     esac
-    [ "${agent%.}" = "$agent" ] || return 1
     case "$agent" in
-        con|prn|aux|nul|com[1-9]|lpt[1-9]|con.*|prn.*|aux.*|nul.*|com[1-9].*|lpt[1-9].*) return 1 ;;
+        *..*|*[!a-z0-9_.-]*) valid_id=0 ;;
     esac
+    [ "${agent%.}" = "$agent" ] || valid_id=0
+    case "$agent" in
+        con|prn|aux|nul|com[1-9]|lpt[1-9]|con.*|prn.*|aux.*|nul.*|com[1-9].*|lpt[1-9].*) valid_id=0 ;;
+    esac
+    if [ -n "$old_lc" ]; then LC_ALL="$old_lc"; else unset LC_ALL; fi
+    [ "$valid_id" -eq 1 ] || return 1
+
     [ -n "$mb" ] || mb="${HOME}/.aim/mailbox"
+    if [ "$mb" = "~" ]; then
+        mb="${HOME}"
+    elif [[ "$mb" == "~/"* ]]; then
+        mb="${HOME}/${mb#\~/}"
+    elif [[ "$mb" == "~"* ]]; then
+        return 1
+    fi
     local unread_dir="${mb}/boxes/${agent}/unread"
     if [ ! -e "$unread_dir" ]; then
+        if [ "$fmt" = "agy-inject" ] || [ "$fmt" = "agy-stop" ]; then
+            printf '{}\n'
+        fi
         return 0
     fi
     if [ -d "$unread_dir" ]; then
@@ -56,6 +88,9 @@ _aim_fast_empty_check() {
         for f in "$unread_dir"/*.json; do
             [ -e "$f" ] && return 1
         done
+        if [ "$fmt" = "agy-inject" ] || [ "$fmt" = "agy-stop" ]; then
+            printf '{}\n'
+        fi
         return 0
     fi
     return 1
