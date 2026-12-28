@@ -245,6 +245,12 @@ def _normalize_workspace_key(raw: str) -> str:
     return text
 
 
+def _is_wsl_mnt_path(raw: str) -> bool:
+    """Return True when `raw` is a WSL `/mnt/<drive>` path (valid on WSL2 POSIX, invalid as native Win32 path)."""
+    text = (raw or "").strip()
+    return bool(re.match(r"^/mnt/[A-Za-z](?:/|$)", text))
+
+
 def _is_pure_posix_path(raw: str) -> bool:
     """Return True when `raw` is a pure POSIX absolute path (`/opt/...`), excluding UNC and WSL `/mnt/<drive>`."""
     text = (raw or "").strip()
@@ -252,7 +258,7 @@ def _is_pure_posix_path(raw: str) -> bool:
         return False
     if re.match(r"^/[A-Za-z]:(?:/|$)", text):
         return False
-    if re.match(r"^/mnt/[A-Za-z](?:/|$)", text):
+    if _is_wsl_mnt_path(text):
         return False
     return True
 
@@ -410,6 +416,12 @@ def check_driver_host_affinity(
         return None
 
     eff_os = host_os or os.name
+    explicit_host_os = str(agent_cfg.get("host_os") or "").strip().lower()
+    if explicit_host_os in ("nt", "posix") and explicit_host_os != eff_os:
+        return {
+            "reason": "HOST_MISMATCH",
+            "detail": f"agent explicitly pinned to host_os={explicit_host_os!r} (current host is {eff_os!r})",
+        }
     raw_cwd = str(agent_cfg.get("cwd") or "").strip()
     explicit_bin = str(agent_cfg.get("binary") or "").strip()
     has_local_explicit_bin = bool(explicit_bin and os.path.isfile(explicit_bin))
@@ -531,12 +543,20 @@ def check_driver_host_affinity(
             return None
 
         if driver in ("agy-cli", "grok-cli", "muse-cli", "codex-cli", "codex-desktop", "vscode-chat"):
-            if explicit_bin and _is_pure_posix_path(explicit_bin) and not has_local_explicit_bin:
+            is_posix_bin = bool(explicit_bin and (_is_pure_posix_path(explicit_bin) or _is_wsl_mnt_path(explicit_bin)))
+            is_posix_cwd = bool(
+                raw_cwd
+                and (
+                    _is_pure_posix_path(raw_cwd)
+                    or (driver != "codex-desktop" and _is_wsl_mnt_path(raw_cwd))
+                )
+            )
+            if is_posix_bin and not has_local_explicit_bin:
                 return {
                     "reason": "HOST_MISMATCH",
                     "detail": f"driver '{driver}' binary {explicit_bin!r} is a POSIX path on Windows host",
                 }
-            if raw_cwd and _is_pure_posix_path(raw_cwd) and not has_local_explicit_bin:
+            if is_posix_cwd and not has_local_explicit_bin:
                 return {
                     "reason": "HOST_MISMATCH",
                     "detail": f"driver '{driver}' cwd {raw_cwd!r} is a POSIX path on Windows host",
@@ -549,12 +569,12 @@ def check_driver_host_affinity(
             raw_cmd = agent_cfg.get("command")
             cmd0 = str(raw_cmd[0]).strip() if isinstance(raw_cmd, list) and raw_cmd else ""
             has_local_cmd0 = bool(cmd0 and os.path.isfile(cmd0))
-            if cmd0 and _is_pure_posix_path(cmd0) and not has_local_cmd0:
+            if cmd0 and (_is_pure_posix_path(cmd0) or _is_wsl_mnt_path(cmd0)) and not has_local_cmd0:
                 return {
                     "reason": "HOST_MISMATCH",
                     "detail": f"command executable {cmd0!r} is a POSIX path on Windows host",
                 }
-            if raw_cwd and _is_pure_posix_path(raw_cwd) and not has_local_cmd0:
+            if raw_cwd and (_is_pure_posix_path(raw_cwd) or _is_wsl_mnt_path(raw_cwd)) and not has_local_cmd0:
                 return {
                     "reason": "HOST_MISMATCH",
                     "detail": f"command cwd {raw_cwd!r} is a POSIX path on Windows host",
@@ -1340,11 +1360,13 @@ def resolve_latest_muse_session(
                 finally:
                     conn.close()
 
+                ws_key_idx = select_cols.index("workspace_key") if "workspace_key" in select_cols else None
+                status_idx = select_cols.index("status") if "status" in select_cols else None
                 for row in rows:
                     raw_sid = str(row[0] or "").strip()
                     raw_ws = str(row[1] or "").strip()
-                    raw_key = str(row[2] or "").strip() if len(row) > 2 else ""
-                    raw_status = str(row[-1] or "").strip().lower() if "status" in cols else ""
+                    raw_key = str(row[ws_key_idx] or "").strip() if ws_key_idx is not None else ""
+                    raw_status = str(row[status_idx] or "").strip().lower() if status_idx is not None else ""
                     if not raw_sid or raw_status in ("corrupt", "invalid", "failed", "error"):
                         continue
                     if not (
@@ -1672,7 +1694,8 @@ def _dispatch_wake_inner(
 ) -> dict[str, Any]:
     agent_id = validate_agent_id(str(agent_cfg["agent_id"]))
     prompt = build_wake_prompt(agent_id, envelopes, mailbox_dir, driver=driver)
-    cwd = agent_cfg.get("cwd") or None
+    raw_cwd = agent_cfg.get("cwd")
+    cwd = os.path.expanduser(str(raw_cwd)) if raw_cwd else None or None
     raw_sid = str(agent_cfg.get("session_id") or "").strip()
     session_id = validate_session_id(raw_sid) if raw_sid else None
 
@@ -2391,9 +2414,21 @@ def _dispatch_wake_inner(
         cap_lines = [ln for ln in cap_out.splitlines() if ln.strip()]
         last_line = cap_lines[-1] if cap_lines else ""
         unsubmitted_composer = bool(re.match(r"^\s*(?:[>❯$#%➜]|\[?input\]?:?)\s+.*\[AIM-MAIL\b", last_line))
+
+        def _cap_has_msg_id(text: str, mid: str) -> bool:
+            if mid in text:
+                return True
+            # Handle mid-turn TUI queued doorbells (e.g. AGY 1.5.13+ ellipsizing `id:20261228T152343... (alt+m ...)`)
+            if len(mid) >= 15:
+                prefix15 = mid[:15]
+                for ln in text.splitlines():
+                    if "[AIM-MAIL" in ln and (f"id:{prefix15}" in ln or f"ids:{prefix15}" in ln) and ("..." in ln or "…" in ln):
+                        return True
+            return False
+
         verified = (
             (sub.returncode == 0)
-            and all(mid in cap_out for mid in msg_ids)
+            and all(_cap_has_msg_id(cap_out, mid) for mid in msg_ids)
             and not unsubmitted_composer
         )
         return {
@@ -2705,7 +2740,7 @@ def inspect_fleet_health(
         if drv == "grokbot-webhook" and raw_http_url:
             raw_http_url = redact_webhook_url(str(raw_http_url))
         target = cfg.get("session_id") or cfg.get("tmux_session") or raw_http_url
-        if not target and drv in ("agy-desktop-sidecar", "agy-cli", "dsh-desktop", "codex-desktop") and cfg.get("cwd"):
+        if not target and drv in ("agy-desktop-sidecar", "agy-cli", "muse-cli", "dsh-desktop", "codex-desktop") and cfg.get("cwd"):
             target = "auto(cwd)"
         target = str(target or "-")
 

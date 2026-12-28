@@ -325,13 +325,13 @@ def test_thread_hop_propagation_over_hop_rejection_dead_parent_and_wait_watch_ra
     req = store.send_envelope(from_agent="lead", to_agent="worker", body="async", max_hops=2)
 
     def watch_claims_after_delay() -> None:
-        time.sleep(0.12)
+        time.sleep(0.05)
         rep = store.reply_message("worker", req["id"], body="fast reply")
         store.claim_envelope("lead", rep["id"])
 
     t = threading.Thread(target=watch_claims_after_delay, daemon=True)
     t.start()
-    arrived = store.wait_for_mail("lead", thread_id=req["thread_id"], timeout=3.0, poll_interval=0.05)
+    arrived = store.wait_for_mail("lead", thread_id=req["thread_id"], timeout=3.0, poll_interval=0.25)
     t.join(timeout=2.0)
     assert arrived is not None
     assert arrived["body"] == "fast reply"

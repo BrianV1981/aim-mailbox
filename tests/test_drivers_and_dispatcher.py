@@ -75,8 +75,10 @@ def test_dry_run_across_all_supported_drivers(tmp_path: Path) -> None:
     configs = [
         ("a-sidecar", {"driver": "agy-desktop-sidecar", "session_id": "uuid-1"}),
         ("a-dsh", {"driver": "dsh-desktop", "cwd": str(tmp_path)}),
+        ("a-codex-desk", {"driver": "codex-desktop", "cwd": str(tmp_path)}),
         ("a-cli", {"driver": "agy-cli", "cwd": str(tmp_path)}),
         ("a-http", {"driver": "opencode-http", "http_url": "http://127.0.0.1:4096", "session_id": "ses_1"}),
+        ("a-grokbot", {"driver": "grokbot-webhook", "http_url": "http://127.0.0.1:4097/hook", "webhook_key": "k1"}),
         ("a-grok", {"driver": "grok-cli", "session_id": "grok-1", "cwd": str(tmp_path)}),
         ("a-muse", {"driver": "muse-cli", "session_id": "muse-1", "cwd": str(tmp_path)}),
         ("a-codex", {"driver": "codex-cli", "session_id": "th-1"}),
@@ -2626,6 +2628,78 @@ def test_atomicity_reclaim_inside_lock_sqlite_fail_closed_and_mcp_headers(tmp_pa
     assert serve_mcp_stdio(io.BytesIO(big_batch), b_out, mailbox_dir=tmp_path / "mb") == 0
     b_resp = json.loads(b_out.getvalue().decode("utf-8").strip())
     assert b_resp["error"]["code"] == -32600
+
+
+def test_driver_parity_tmux_agy_ellipsized_verify_muse_target_row2_and_mntc_affinity(tmp_path: Path) -> None:
+    from aim_mailbox.drivers import (
+        check_driver_host_affinity,
+        inspect_fleet_health,
+        resolve_latest_muse_session,
+    )
+
+    # 1. MISSED-02: tmux driver accepts AGY 1.5.13+ ellipsized queued doorbell (`id:<ts15>... (alt+m to send immediately)`)
+    fake_tmux_agy = _make_fake_cli(
+        tmp_path,
+        "fake_tmux_agy_ellipsis",
+        (
+            "import re, sys\n"
+            "from pathlib import Path\n"
+            f"buf_file = Path({str(tmp_path / 'agy_tmux_buf.txt')!r})\n"
+            "args = sys.argv[1:]\n"
+            "if args and args[0] == 'has-session': sys.exit(0)\n"
+            "if args and args[0] == 'display-message': print('agy.real'); sys.exit(0)\n"
+            "if args and args[0] == 'set-buffer':\n"
+            "    buf_file.write_text(args[-1], encoding='utf-8')\n"
+            "    sys.exit(0)\n"
+            "if args and args[0] in ('paste-buffer', 'send-keys'): sys.exit(0)\n"
+            "if args and args[0] == 'capture-pane':\n"
+            "    raw = buf_file.read_text(encoding='utf-8')\n"
+            "    m = re.search(r'id:([^\\]\\s]+)', raw)\n"
+            "    trunc = m.group(1)[:18] + '...' if m else 'id:missing'\n"
+            "    print(f'▸ [AIM-MAIL from:aim-auditor reply_to:aim-auditor id:{trunc} (alt+m to send immediately)')\n"
+            "    print('>')\n"
+            "    sys.exit(0)\n"
+            "sys.exit(0)\n"
+        ),
+    )
+    st_tm = MailboxStore(tmp_path / "tm_agy_mb")
+    st_tm.register_agent("aim-grammar", driver="tmux", tmux_session="aim-grammar", binary=str(fake_tmux_agy))
+    st_tm.send_envelope(from_agent="aim-auditor", to_agent="aim-grammar", body="queued mid-turn", operator_approved=True)
+    s_tm = pulse_mailbox(st_tm, agent_id="aim-grammar")
+    assert len(s_tm["dispatched"]) == 1
+    assert s_tm["dispatched"][0]["result"]["status"] == "DELIVERED"
+
+    # 2. inspect_fleet_health() reports target="auto(cwd)" for muse-cli (matching cmd_agents)
+    fake_muse = _make_fake_cli(tmp_path, "fake_muse_t", "print('{}')\n")
+    st_m = MailboxStore(tmp_path / "muse_mb")
+    st_m.register_agent("muse-auto-target", driver="muse-cli", binary=str(fake_muse), cwd=str(tmp_path))
+    rep = inspect_fleet_health(st_m)
+    assert rep["agents"]["muse-auto-target"]["target"] == "auto(cwd)"
+
+    # 3. resolve_latest_muse_session() handles `sessions` table with `status` column and NO `workspace_key`
+    db = tmp_path / "muse_no_wskey.db"
+    conn = sqlite3.connect(str(db))
+    conn.execute("CREATE TABLE sessions (session_id TEXT, workspace_root TEXT, updated_at_us INTEGER, status TEXT)")
+    conn.execute(
+        "INSERT INTO sessions VALUES (?, ?, ?, ?)",
+        ("12345678-1111-4222-8333-444444444444", str(tmp_path), 100, "valid"),
+    )
+    conn.commit()
+    conn.close()
+    assert resolve_latest_muse_session(str(tmp_path), session_db=str(db)) == "12345678-1111-4222-8333-444444444444"
+
+    # 4. /mnt/c/... CLI agent is HOST_MISMATCH on Windows ('nt') and owned by POSIX/WSL2 ('posix') — zero dual-OS split-brain
+    assert (
+        check_driver_host_affinity({"driver": "muse-cli", "cwd": "/mnt/c/Projects/app"}, host_os="nt") or {}
+    ).get("reason") == "HOST_MISMATCH"
+    assert check_driver_host_affinity({"driver": "muse-cli", "cwd": "/mnt/c/Projects/app"}, host_os="posix") is None
+
+    # 5. Explicit host_os pinning enforces ownership deterministically
+    assert (
+        check_driver_host_affinity({"driver": "muse-cli", "host_os": "posix"}, host_os="nt") or {}
+    ).get("reason") == "HOST_MISMATCH"
+    assert check_driver_host_affinity({"driver": "muse-cli", "host_os": "posix"}, host_os="posix") is None
+
 
 
 

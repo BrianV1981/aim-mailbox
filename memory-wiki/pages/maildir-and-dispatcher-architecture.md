@@ -13,13 +13,16 @@ Using a **Maildir JSON layout** eliminates shared file locks completely:
 ~/.aim/mailbox/                     # (or %USERPROFILE%\.aim\mailbox shared via AIM_MAILBOX_DIR)
 ├── agents.json                     # Logical agent address book, driver config & mechanical DND state
 ├── locks/
-│   ├── _agents.lock.json           # Atomic O_CREAT|O_EXCL lock for agents.json RMW
-│   ├── _sidecar_heartbeat.json     # Non-fatal Sidecar liveness stamp for cross-OS `amail agents --check`
+│   ├── _agents.lock.json           # Atomic lock for agents.json RMW
+│   ├── _sidecar_heartbeat.json     # Non-fatal Sidecar liveness stamp (when ANTIGRAVITY_LS_ADDRESS is set)
+│   ├── _watch_heartbeat.json       # Non-fatal standalone `watch` liveness stamp
 │   ├── _dsh_heartbeat.json         # Non-fatal DeepSeek Harness Cordis plugin liveness & loopback bridge stamp
 │   └── <agent_id>.lock.json        # Per-agent dispatch lease with PID + TTL expiry
+├── threads/
+│   └── <thread_id>.json            # O(1) per-thread hop/max_hops cache (validated thread IDs)
 └── boxes/
     └── <agent_id>/
-        ├── tmp/                # Staging write target before atomic rename
+        ├── tmp/                # Staging write target (`.tmp_*`, `.claim_*`, `.stage_*`) before atomic rename
         ├── unread/             # Newly delivered envelopes waiting for wake/read
         ├── claimed/            # Envelopes currently leased to a waking agent
         ├── done/               # Acknowledged/completed envelopes + delivery receipts
@@ -27,42 +30,47 @@ Using a **Maildir JSON layout** eliminates shared file locks completely:
 ```
 
 ### Atomic State Transitions (`os.replace`)
-1. **Write (`send`):** Sender writes full JSON to `boxes/<to>/tmp/<ts>_<ulid>.tmp`, flushes, and atomically renames via `os.replace()` into `boxes/<to>/unread/<ts>_<ulid>.json`. Readers never observe half-written files.
-2. **Claim (`pulse` / `read`):** Dispatcher or recipient atomically renames `unread/<msg>.json` → `claimed/<msg>.json`. If two processes race, exactly one wins `os.replace()`; the loser gets `FileNotFoundError` and skips cleanly.
-3. **Complete (`ack`) or Quarantine (`dead`):** Moved atomically to `done/` (recording `acked_at` and `delivery` receipt) or `dead/` (if `hop_count > max_hops` or max retries exceeded).
+1. **Write (`send`):** Sender writes full JSON to `boxes/<to>/tmp/.tmp_<id>.json_<hex8>`, fsyncs, and atomically renames via `os.replace()` into `boxes/<to>/unread/<YYYYMMDDTHHMMSSffffffZ>_<hex8>.json`. Readers never observe half-written files.
+2. **Claim (`pulse` / `read`):** Dispatcher or recipient atomically stages `unread/<msg>.json` → `tmp/.claim_<msg>_<hex8>.json`, mutates `attempts`/`claimed_at`, writes complete JSON to `claimed/<msg>.json`, and removes the stage file. If two processes race, exactly one wins `os.replace()`; the loser gets `FileNotFoundError` and skips cleanly.
+3. **Complete (`ack`) or Quarantine (`dead`):** Atomically staged via `tmp/.stage_*` and written to `done/` (recording `acked_at` and `delivery` receipt) or `dead/` (if `hop_count > max_hops` or max retries exceeded).
 
 ---
 
 ## 2. Envelope & Agent Registry Schemas
 
-### Envelope JSON (`<ts>_<ulid>.json`)
+### Envelope JSON (`<YYYYMMDDTHHMMSSffffffZ>_<hex8>.json`)
 ```json
 {
-  "id": "20261118T143655Z_01JCY8...",
-  "thread_id": "thr_01JCY8...",
+  "id": "20261118T143655000000Z_a1b2c3d4",
+  "thread_id": "thr_9f8e7d6c5b4a",
+  "in_reply_to": null,
   "from": "aim-joshua",
   "to": "copy-cat",
   "reply_to": "aim-joshua",
   "subject": "Audit status check",
   "body": "Verify Episode 02 manifest schema; see attached ref.",
   "refs": ["specs/ep02.json"],
+  "priority": "normal",
+  "coalesce_key": null,
   "hop_count": 0,
   "max_hops": 1,
   "ack_required": true,
   "operator_approved": true,
-  "created_at": "2026-11-18T14:36:53Z",
+  "attempts": 0,
+  "max_attempts": 3,
+  "created_at": "2026-11-18T14:36:53.000000Z",
   "delivery": {
     "driver": "agy-desktop-sidecar",
     "returncode": 0,
-    "delivered_at": "2026-11-18T14:36:55Z"
+    "delivered_at": "2026-11-18T14:36:55.000000Z"
   }
 }
 ```
 
 ### Logical Address Book (`agents.json`)
 Maps human/agent-friendly logical names (`aim-joshua`, `aim-auditor`, `copy-cat`) to their host environment and last-mile wake driver (see [Windows 11 & Cross-OS Drivers](windows-11-and-cross-os-drivers.md)):
-- `driver`: `"none"` | `"agy-desktop-sidecar"` | `"dsh-desktop"` | `"codex-desktop"` | `"grokbot-webhook"` | `"agy-cli"` | `"opencode-http"` | `"grok-cli"` | `"codex-cli"` | `"vscode-chat"` | `"tmux"` | `"command"`
-- `cwd`: Target project workspace root (auto-resolves latest top-level Antigravity `conversation_id` across `/aim-handoff` rotations when `session_id` is omitted)
+- `driver`: `"none"` | `"agy-desktop-sidecar"` | `"dsh-desktop"` | `"codex-desktop"` | `"grokbot-webhook"` | `"agy-cli"` | `"opencode-http"` | `"grok-cli"` | `"muse-cli"` | `"codex-cli"` | `"vscode-chat"` | `"tmux"` | `"command"`
+- `cwd`: Target project workspace root (auto-resolves latest top-level session for Antigravity, DSH, Codex Desktop, and Muse Code CLI when `session_id` is omitted)
 - `session_id`: Optional pinned conversation/session UUID (cleared via `--clear-session-id`)
 - `dnd`, `dnd_until`, `dnd_reason`: Optional mechanical Do-Not-Disturb wake guard (`amail register <agent> --dnd [--dnd-ttl <sec>] [--dnd-reason "..."]`, `v0.3.1`) that defers wakes (`DND_ACTIVE`, `attempts=0`) and fails closed (`rc=2`) on `send --wake` unless `--allow-deferred`
 - `tmux_session` / `http_url` / `webhook_key`: Optional driver-specific endpoint metadata (`grokbot-webhook` uses the routine webhook URL + Bearer key; `webhook_key` is stored `0600` and redacted in CLI JSON output)
