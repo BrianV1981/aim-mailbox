@@ -1437,13 +1437,16 @@ def is_agy_session_idle(session_id: str, summary_db: str | None = None, home_dir
     return True
 
 
-def _is_healthy_agentapi_wrapper(path: Path) -> bool:
-    if not path.is_file():
+def _is_healthy_agentapi_wrapper(path: Path | str) -> bool:
+    raw = os.fspath(path)
+    if not os.path.isfile(raw):
         return False
-    if path.suffix.lower() in (".exe", ".bat", ".cmd"):
+    _, ext = os.path.splitext(raw)
+    if ext.lower() in (".exe", ".bat", ".cmd"):
         return True
     try:
-        head = path.read_bytes()[:512]
+        with open(raw, "rb") as fh:
+            head = fh.read(512)
     except OSError:
         return False
     if not head.startswith(b"#!"):
@@ -1454,56 +1457,54 @@ def _is_healthy_agentapi_wrapper(path: Path) -> bool:
     m = re.search(r"""exec\s+["']?([^"'\s]+)["']?""", text)
     if m:
         raw_target = m.group(1)
-        target = Path(raw_target)
-        if (target.is_absolute() or raw_target.startswith("/")) and not target.is_file():
+        if (os.path.isabs(raw_target) or raw_target.startswith("/")) and not os.path.isfile(raw_target):
             return False
     return True
 
 
-def _resolve_agentapi_prefix(binary_override: str | None = None, home_dir: Path | None = None) -> list[str]:
+def _resolve_agentapi_prefix(binary_override: str | None = None, home_dir: Path | str | None = None) -> list[str]:
     if binary_override:
         if binary_override.lower().endswith("language_server.exe") or binary_override.endswith("agy.real"):
             return [binary_override, "agentapi"]
-        ov_path = Path(binary_override)
-        if not ov_path.is_file() or _is_healthy_agentapi_wrapper(ov_path):
+        if not os.path.isfile(binary_override) or _is_healthy_agentapi_wrapper(binary_override):
             return [binary_override]
 
-    home = home_dir or Path.home()
-    win_ls = (
-        home
-        / "AppData"
-        / "Local"
-        / "Programs"
-        / "Antigravity"
-        / "resources"
-        / "bin"
-        / "language_server.exe"
+    home = os.fspath(home_dir) if home_dir is not None else os.path.expanduser("~")
+    win_ls = os.path.join(
+        home,
+        "AppData",
+        "Local",
+        "Programs",
+        "Antigravity",
+        "resources",
+        "bin",
+        "language_server.exe",
     )
-    if win_ls.is_file():
-        return [str(win_ls), "agentapi"]
+    if os.path.isfile(win_ls):
+        return [win_ls, "agentapi"]
 
     which_bin = shutil.which("agentapi")
-    if which_bin and not which_bin.lower().endswith((".bat", ".cmd")) and _is_healthy_agentapi_wrapper(Path(which_bin)):
+    if which_bin and not which_bin.lower().endswith((".bat", ".cmd")) and _is_healthy_agentapi_wrapper(which_bin):
         return [which_bin]
 
     for cand in (
-        home / ".gemini" / "antigravity" / "bin" / "agentapi.exe",
-        home / ".gemini" / "antigravity" / "bin" / "agentapi",
-        home / ".gemini" / "antigravity-cli" / "bin" / "agentapi",
+        os.path.join(home, ".gemini", "antigravity", "bin", "agentapi.exe"),
+        os.path.join(home, ".gemini", "antigravity", "bin", "agentapi"),
+        os.path.join(home, ".gemini", "antigravity-cli", "bin", "agentapi"),
     ):
-        if cand.is_file() and _is_healthy_agentapi_wrapper(cand):
-            return [str(cand)]
+        if os.path.isfile(cand) and _is_healthy_agentapi_wrapper(cand):
+            return [cand]
 
     for agy_real in (
-        home / ".local" / "bin" / "agy.real",
-        Path(shutil.which("agy.real")) if shutil.which("agy.real") else None,
+        os.path.join(home, ".local", "bin", "agy.real"),
+        shutil.which("agy.real"),
     ):
-        if agy_real is not None and agy_real.is_file():
-            return [str(agy_real), "agentapi"]
+        if agy_real and os.path.isfile(agy_real):
+            return [agy_real, "agentapi"]
 
-    bat_cand = home / ".gemini" / "antigravity" / "bin" / "agentapi.bat"
-    if bat_cand.is_file():
-        return [str(bat_cand)]
+    bat_cand = os.path.join(home, ".gemini", "antigravity", "bin", "agentapi.bat")
+    if os.path.isfile(bat_cand):
+        return [bat_cand]
     return [which_bin or "agentapi"]
 
 

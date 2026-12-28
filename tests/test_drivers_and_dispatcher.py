@@ -1329,6 +1329,7 @@ def test_cross_os_watcher_host_affinity_never_claims_or_quarantines_foreign_queu
     # 1. Simulate Windows 11 Sidecar running 5 watch cycles across shared agents.json
     with monkeypatch.context() as mp:
         mp.setattr(os, "name", "nt")
+        mp.setattr("aim_mailbox.drivers._is_healthy_agentapi_wrapper", lambda _p: True)
         mp.setattr(shutil, "which", lambda _name: None)
         mp.setenv("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:55555")
 
