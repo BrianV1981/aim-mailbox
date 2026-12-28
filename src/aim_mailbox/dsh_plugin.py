@@ -10,7 +10,15 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .store import MailboxError, _chmod_safe, _unlink_with_retry, resolve_mailbox_dir, validate_agent_id, write_json_atomic
+from .store import (
+    MailboxError,
+    _chmod_safe,
+    _unlink_with_retry,
+    resolve_mailbox_dir,
+    validate_agent_id,
+    write_json_atomic,
+    write_text_atomic,
+)
 
 _PATCH_BEGIN = "# --- BEGIN AIM-MAILBOX DSH PLUGIN ---"
 _PATCH_END = "# --- END AIM-MAILBOX DSH PLUGIN ---"
@@ -121,13 +129,36 @@ function writeFileAtomic(dstPath, content, mode = 0o600) {
   const dir = path.dirname(dstPath);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const tmpPath = path.join(dir, `.tmp_${path.basename(dstPath)}_${process.pid}_${randomBytes(4).toString("hex")}`);
-  fs.writeFileSync(tmpPath, content, { encoding: "utf8", mode });
   try {
-    fs.chmodSync(tmpPath, mode);
-  } catch {
-    // chmod is best-effort on Windows NTFS
+    fs.writeFileSync(tmpPath, content, { encoding: "utf8", mode, flag: "wx" });
+    try {
+      fs.chmodSync(tmpPath, mode);
+    } catch {
+      // chmod is best-effort on Windows NTFS
+    }
+    let lastErr = null;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      try {
+        fs.renameSync(tmpPath, dstPath);
+        lastErr = null;
+        break;
+      } catch (err) {
+        if (err && (err.code === "EPERM" || err.code === "EBUSY" || err.code === "EACCES")) {
+          lastErr = err;
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (lastErr) throw lastErr;
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // best-effort temp cleanup
+    }
+    throw err;
   }
-  fs.renameSync(tmpPath, dstPath);
 }
 
 function stripFrontmatter(markdown) {
@@ -569,6 +600,10 @@ export async function apply(ctx, config = {}) {
         return decision;
       }
       if (sessionId) {
+        if (lastDigestBySession.size >= 512 && !lastDigestBySession.has(sessionId)) {
+          const oldestKey = lastDigestBySession.keys().next().value;
+          if (oldestKey !== undefined) lastDigestBySession.delete(oldestKey);
+        }
         lastDigestBySession.set(sessionId, summary.digest);
       }
       const reminder = buildReminderMessage(resolvedAgent, summary);
@@ -583,6 +618,7 @@ export async function apply(ctx, config = {}) {
   const bridgeToken = randomBytes(32).toString("hex");
   const tokenFile = path.join(dshHome, "aim-mailbox-bridge.token");
   const heartbeatFile = path.join(mailboxDir, "locks", "_dsh_heartbeat.json");
+  const recentWakeKeys = new Map();
   writeFileAtomic(tokenFile, `${bridgeToken}\n`, 0o600);
 
   const server = http.createServer(async (req, res) => {
@@ -622,6 +658,14 @@ export async function apply(ctx, config = {}) {
         return;
       }
 
+      const idempKey = String(payload?.idempotency_key || "").trim();
+      if (idempKey && recentWakeKeys.has(idempKey)) {
+        const cached = recentWakeKeys.get(idempKey);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ...cached, deduplicated: true }));
+        return;
+      }
+
       const target = await resolveOrCreateDshSession(ctx, {
         sessionId: payload?.session_id,
         cwd: payload?.cwd,
@@ -639,14 +683,20 @@ export async function apply(ctx, config = {}) {
           rpcId: randomUUID(),
         }
       );
+      const okBody = {
+        ok: true,
+        session_id: target.sessionId,
+        resolved_dynamically: target.resolvedDynamically,
+      };
+      if (idempKey) {
+        if (recentWakeKeys.size >= 256) {
+          const firstKey = recentWakeKeys.keys().next().value;
+          if (firstKey !== undefined) recentWakeKeys.delete(firstKey);
+        }
+        recentWakeKeys.set(idempKey, okBody);
+      }
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(
-        JSON.stringify({
-          ok: true,
-          session_id: target.sessionId,
-          resolved_dynamically: target.resolvedDynamically,
-        })
-      );
+      res.end(JSON.stringify(okBody));
     } catch (err) {
       res.writeHead(500, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ok: false, error: String(err?.message || err) }));
@@ -876,23 +926,13 @@ def install_dsh_plugin(
                 "engines": {"dsh": ">=0.1.0-0"},
             },
         )
-        index_tmp = plugin_dir / f".tmp_index_{os.getpid()}.js"
-        index_tmp.write_text(_DSH_PLUGIN_INDEX_JS, encoding="utf-8", newline="\n")
-        _chmod_safe(index_tmp, 0o600)
-        os.replace(index_tmp, plugin_dir / "index.js")
+        write_text_atomic(plugin_dir / "index.js", _DSH_PLUGIN_INDEX_JS, mode=0o600, newline="\n")
 
         existing_yaml = patch_path.read_text(encoding="utf-8") if patch_path.is_file() else ""
         merged_yaml = _merge_cordis_patch_yaml(existing_yaml, patch_block)
-        patch_tmp = profile_dir / f".tmp_cordis_patch_{os.getpid()}.yml"
-        patch_tmp.write_text(merged_yaml, encoding="utf-8", newline="\n")
-        _chmod_safe(patch_tmp, 0o600)
-        os.replace(patch_tmp, patch_path)
+        write_text_atomic(patch_path, merged_yaml, mode=0o600, newline="\n")
 
-        skill_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        skill_tmp = skill_path.parent / f".tmp_skill_{os.getpid()}.md"
-        skill_tmp.write_text(_load_canonical_skill_markdown(), encoding="utf-8", newline="\n")
-        _chmod_safe(skill_tmp, 0o600)
-        os.replace(skill_tmp, skill_path)
+        write_text_atomic(skill_path, _load_canonical_skill_markdown(), mode=0o600, newline="\n")
 
     out: dict[str, Any] = {
         "installed": not dry_run,
@@ -948,9 +988,7 @@ def uninstall_dsh_plugin(
                     final_yaml = "[]\n"
                 else:
                     final_yaml = cleaned_yaml.rstrip() + "\n"
-                patch_tmp = profile_dir / f".tmp_cordis_patch_{os.getpid()}.yml"
-                patch_tmp.write_text(final_yaml, encoding="utf-8", newline="\n")
-                os.replace(patch_tmp, patch_path)
+                write_text_atomic(patch_path, final_yaml, mode=0o600, newline="\n")
 
     if plugin_dir.exists():
         found = True

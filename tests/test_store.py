@@ -740,3 +740,44 @@ def test_security_input_validation_thread_subject_body_tmux_and_webhook_https(tm
     assert sanitize_display_agent_id("@Aim-Auditor") == "aim-auditor"
 
 
+def test_atomicity_zombie_cleanup_thread_cache_wait_pruning_and_gc_tmp(tmp_path: Path) -> None:
+    store = MailboxStore(tmp_path / "mb")
+    m = store.send_envelope(from_agent="lead", to_agent="worker", body="race test", ack_required=True)
+    claimed = store.claim_envelope("worker", m["id"])
+    assert claimed is not None
+
+    # Simulate a pre-existing zombie duplicate in claimed/ alongside done/
+    box = store.boxes_dir / "worker"
+    claimed_file = box / "claimed" / f"{m['id']}.json"
+    done_file = box / "done" / f"{m['id']}.json"
+    done_payload = dict(claimed)
+    done_payload["acked_at"] = utc_iso()
+    done_file.write_text(json.dumps(done_payload), encoding="utf-8")
+    assert claimed_file.is_file() and done_file.is_file()
+
+    # release_claim() must return done AND unlink the zombie claimed/ file
+    res = store.release_claim("worker", m["id"], last_error="CLAIM_LEASE_EXPIRED")
+    assert res["state"] == "done"
+    assert not claimed_file.exists()
+    assert done_file.is_file()
+
+    # Thread metadata cache exists under threads/<tid>.json and serves O(1) bounds
+    t_meta = store.threads_dir / f"{m['thread_id']}.json"
+    assert t_meta.is_file()
+    assert store._lookup_thread_bounds(m["thread_id"]) == (0, 1)
+
+    # wait_for_mail skips historical done/ envelopes by UTC filename prefix without re-parsing them
+    old_done = box / "done" / "20200101T000000000000Z_deadbeef.json"
+    old_done.write_text("{CORRUPT_NOT_PARSED", encoding="utf-8")
+    assert store.wait_for_mail("worker", timeout=0.05, poll_interval=0.05) is None
+
+    # gc_mailbox prunes aged orphaned tmp/.tmp_* files (>24h old)
+    stale_tmp = box / "tmp" / ".tmp_orphan_1234"
+    stale_tmp.write_text("orphan", encoding="utf-8")
+    old_ts = time.time() - 90000.0
+    os.utime(stale_tmp, (old_ts, old_ts))
+    store.gc_mailbox(agent_id="worker", done_days=14, dead_days=30)
+    assert not stale_tmp.exists()
+
+
+

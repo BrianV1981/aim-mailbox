@@ -360,24 +360,30 @@ def _read_text_with_retry(path: Path, retries: int = 6, delay: float = 0.02) -> 
     return ""
 
 
-def write_json_atomic(dst: Path, payload: Any, tmp_dir: Path | None = None) -> None:
+def write_text_atomic(
+    dst: Path,
+    text: str,
+    *,
+    tmp_dir: Path | None = None,
+    mode: int = 0o600,
+    newline: str = "\n",
+) -> None:
     _mkdir_private(dst.parent)
     stage_dir = tmp_dir or dst.parent
     _mkdir_private(stage_dir)
     tmp_path = stage_dir / f".tmp_{dst.name}_{uuid.uuid4().hex[:8]}"
-    encoded = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
     try:
-        fd = os.open(str(tmp_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(encoded)
+        fd = os.open(str(tmp_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode)
+        with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as fh:
+            fh.write(text)
             fh.flush()
             try:
                 os.fsync(fh.fileno())
             except OSError:
                 pass
-        _chmod_safe(tmp_path, 0o600)
+        _chmod_safe(tmp_path, mode)
         _replace_with_retry(tmp_path, dst)
-        _chmod_safe(dst, 0o600)
+        _chmod_safe(dst, mode)
     except Exception:
         try:
             if tmp_path.exists():
@@ -385,6 +391,11 @@ def write_json_atomic(dst: Path, payload: Any, tmp_dir: Path | None = None) -> N
         except OSError:
             pass
         raise
+
+
+def write_json_atomic(dst: Path, payload: Any, tmp_dir: Path | None = None) -> None:
+    encoded = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    write_text_atomic(dst, encoded, tmp_dir=tmp_dir, mode=0o600, newline="\n")
 
 
 def generate_message_id(now: dt.datetime | None = None) -> str:
@@ -425,6 +436,7 @@ class MailboxStore:
         self.root = resolve_mailbox_dir(root_dir)
         self.boxes_dir = self.root / "boxes"
         self.locks_dir = self.root / "locks"
+        self.threads_dir = self.root / "threads"
         self.agents_file = self.root / "agents.json"
 
     def ensure_root(self) -> None:
@@ -561,38 +573,94 @@ class MailboxStore:
                 raise MailboxError(f"Failed to read agent registry {self.agents_file}: {exc}") from exc
         return {}
 
+    def _write_lock_exclusive(self, lock_path: Path, payload: dict[str, Any]) -> None:
+        """Create a lockfile atomically with full JSON payload (zero-byte window eliminated on POSIX via os.link)."""
+        encoded = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+        if os.name != "nt":
+            tmp_lock = self.locks_dir / f".tmp_lock_{uuid.uuid4().hex[:10]}"
+            try:
+                fd = os.open(str(tmp_lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                try:
+                    os.write(fd, encoded)
+                finally:
+                    os.close(fd)
+                _chmod_safe(tmp_lock, 0o600)
+                os.link(str(tmp_lock), str(lock_path))
+                return
+            except OSError as exc:
+                if isinstance(exc, FileExistsError) or getattr(exc, "errno", None) == errno.EEXIST:
+                    raise FileExistsError(str(lock_path)) from exc
+                # Fall back to O_CREAT|O_EXCL on filesystems without hardlink support (e.g. FAT/9P variants)
+            finally:
+                try:
+                    tmp_lock.unlink()
+                except OSError:
+                    pass
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            os.write(fd, encoded)
+        finally:
+            os.close(fd)
+        _chmod_safe(lock_path, 0o600)
+
+    def _is_lock_expired(self, lock_path: Path, existing: dict[str, Any], default_ttl: float) -> bool:
+        """Check lock expiry, using filesystem mtime on cross-OS locks to resist WSL2<->Win11 clock skew."""
+        ttl = float(existing.get("ttl_seconds") or default_ttl)
+        lock_host = str(existing.get("host_os") or "")
+        if lock_host and lock_host != os.name:
+            try:
+                lock_mtime = lock_path.stat().st_mtime
+                probe = self.locks_dir / f".clock_probe_{uuid.uuid4().hex[:8]}"
+                try:
+                    pfd = os.open(str(probe), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                    os.close(pfd)
+                    fs_now = probe.stat().st_mtime
+                finally:
+                    try:
+                        probe.unlink()
+                    except OSError:
+                        pass
+                return (fs_now - lock_mtime) >= max(1.0, ttl)
+            except OSError:
+                pass
+        exp = parse_utc_iso(existing["expires_at"])
+        return utc_now() >= exp
+
     def _acquire_agents_lock(self, timeout: float = 5.0) -> tuple[Path, str]:
         self.ensure_root()
         lock_path = self.locks_dir / "_agents.lock.json"
         token = uuid.uuid4().hex
+        lock_ttl = 30.0
         deadline = time.monotonic() + max(0.5, float(timeout))
         while True:
             now = utc_now()
             payload = {
                 "token": token,
                 "pid": os.getpid(),
+                "host_os": os.name,
+                "ttl_seconds": lock_ttl,
                 "acquired_at": utc_iso(now),
-                "expires_at": utc_iso(now + dt.timedelta(seconds=10.0)),
+                "expires_at": utc_iso(now + dt.timedelta(seconds=lock_ttl)),
             }
             try:
-                fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    json.dump(payload, fh)
-                    fh.write("\n")
-                _chmod_safe(lock_path, 0o600)
+                self._write_lock_exclusive(lock_path, payload)
                 return lock_path, token
             except (FileExistsError, PermissionError):
                 try:
                     if lock_path.exists():
-                        existing = json.loads(_read_text_with_retry(lock_path))
-                        if utc_now() >= parse_utc_iso(existing["expires_at"]):
+                        raw_txt = _read_text_with_retry(lock_path)
+                        if not raw_txt.strip():
+                            time.sleep(0.015)
+                            continue
+                        existing = json.loads(raw_txt)
+                        if self._is_lock_expired(lock_path, existing, lock_ttl):
                             stale_tok = str(existing.get("token") or "")
                             if stale_tok:
                                 self._reclaim_stale_lock(lock_path, "_agents", stale_tok)
                 except (OSError, KeyError, ValueError, json.JSONDecodeError):
                     try:
-                        if lock_path.exists() and (time.time() - lock_path.stat().st_mtime) > 10.0:
-                            _unlink_with_retry(lock_path)
+                        if lock_path.exists() and (time.time() - lock_path.stat().st_mtime) > lock_ttl:
+                            self._reclaim_stale_lock(lock_path, "_agents", None)
                     except OSError:
                         pass
                 if time.monotonic() >= deadline:
@@ -600,12 +668,7 @@ class MailboxStore:
                 time.sleep(0.01)
 
     def _release_agents_lock(self, lock_path: Path, token: str) -> None:
-        try:
-            existing = json.loads(_read_text_with_retry(lock_path))
-            if existing.get("token") == token:
-                _unlink_with_retry(lock_path)
-        except (OSError, json.JSONDecodeError):
-            pass
+        self._reclaim_stale_lock(lock_path, "_agents", token)
 
     def load_agents(self) -> dict[str, dict[str, Any]]:
         return self._read_agents_raw(strict=False)
@@ -741,17 +804,27 @@ class MailboxStore:
     # Per-Agent Dispatch Lease Locks (locks/<agent>.lock.json)
     # ------------------------------------------------------------------
     def _reclaim_stale_lock(self, lock_path: Path, lock_key: str, expected_token: str | None) -> bool:
-        guard_tag = re.sub(r"[^A-Za-z0-9_.-]", "_", expected_token or "corrupt")[:40]
-        guard_path = self.locks_dir / f".reclaim_{lock_key}_{guard_tag}"
-        try:
-            gfd = os.open(str(guard_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            os.close(gfd)
-        except FileExistsError:
+        """Atomically serialize stale-lock reclamation and owner release using one per-lock guard."""
+        safe_key = re.sub(r"[^A-Za-z0-9_.-]", "_", lock_key)[:48]
+        guard_path = self.locks_dir / f".reclaim_{safe_key}"
+        acquired_guard = False
+        for _ in range(6):
             try:
-                if (time.time() - guard_path.stat().st_mtime) > 5.0:
-                    _unlink_with_retry(guard_path)
+                gfd = os.open(str(guard_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                os.close(gfd)
+                acquired_guard = True
+                break
+            except FileExistsError:
+                try:
+                    if (time.time() - guard_path.stat().st_mtime) > 30.0:
+                        _unlink_with_retry(guard_path)
+                        continue
+                except OSError:
+                    pass
+                time.sleep(0.01)
             except OSError:
-                pass
+                return False
+        if not acquired_guard:
             return False
 
         try:
@@ -779,38 +852,40 @@ class MailboxStore:
         aid = validate_agent_id(agent_id)
         lock_path = self.locks_dir / f"{aid}.lock.json"
         token = uuid.uuid4().hex
+        eff_ttl = max(1.0, float(ttl_seconds))
         now = utc_now()
-        expires = now + dt.timedelta(seconds=max(1.0, float(ttl_seconds)))
+        expires = now + dt.timedelta(seconds=eff_ttl)
         payload = {
             "agent_id": aid,
             "token": token,
             "pid": os.getpid(),
+            "host_os": os.name,
+            "ttl_seconds": eff_ttl,
             "acquired_at": utc_iso(now),
             "expires_at": utc_iso(expires),
         }
 
-        for _ in range(4):
+        for _ in range(6):
             try:
-                fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    json.dump(payload, fh, indent=2)
-                    fh.write("\n")
-                _chmod_safe(lock_path, 0o600)
+                self._write_lock_exclusive(lock_path, payload)
                 return token
             except PermissionError:
                 time.sleep(0.02)
                 continue
             except FileExistsError:
                 try:
-                    existing = json.loads(_read_text_with_retry(lock_path))
-                    exp = parse_utc_iso(existing["expires_at"])
-                    if utc_now() >= exp:
+                    raw_txt = _read_text_with_retry(lock_path)
+                    if not raw_txt.strip():
+                        time.sleep(0.015)
+                        continue
+                    existing = json.loads(raw_txt)
+                    if self._is_lock_expired(lock_path, existing, eff_ttl):
                         stale_tok = str(existing.get("token") or "")
                         if stale_tok and self._reclaim_stale_lock(lock_path, aid, stale_tok):
                             continue
                 except (OSError, KeyError, ValueError, json.JSONDecodeError):
                     try:
-                        if lock_path.exists() and (time.time() - lock_path.stat().st_mtime) > ttl_seconds:
+                        if lock_path.exists() and (time.time() - lock_path.stat().st_mtime) > eff_ttl:
                             if self._reclaim_stale_lock(lock_path, aid, None):
                                 continue
                     except OSError:
@@ -823,20 +898,54 @@ class MailboxStore:
         lock_path = self.locks_dir / f"{aid}.lock.json"
         if not lock_path.is_file():
             return False
-        try:
-            existing = json.loads(_read_text_with_retry(lock_path))
-            if existing.get("token") != token:
-                return False
-            _unlink_with_retry(lock_path)
-            return True
-        except (OSError, json.JSONDecodeError):
-            return False
+        return self._reclaim_stale_lock(lock_path, aid, token)
 
     # ------------------------------------------------------------------
     # Envelope Operations
     # ------------------------------------------------------------------
+    def _thread_meta_path(self, thread_id: str) -> Path:
+        clean_tid = validate_thread_id(thread_id)
+        meta_path = self.threads_dir / f"{clean_tid}.json"
+        _ensure_within(meta_path, self.threads_dir, "thread metadata")
+        return meta_path
+
+    def _record_thread_bounds(self, thread_id: str, hop_count: int, max_hops: int) -> None:
+        """Non-fatally maintain O(1) per-thread hop metadata under `threads/<thread_id>.json`."""
+        try:
+            meta_path = self._thread_meta_path(thread_id)
+            highest = int(hop_count)
+            min_max = int(max_hops)
+            if meta_path.is_file():
+                try:
+                    existing = json.loads(_read_text_with_retry(meta_path))
+                    if isinstance(existing, dict):
+                        highest = max(highest, int(existing.get("highest_hop", 0)))
+                        min_max = min(min_max, int(existing.get("max_hops", min_max)))
+                except (OSError, ValueError, json.JSONDecodeError):
+                    pass
+            write_json_atomic(
+                meta_path,
+                {
+                    "thread_id": validate_thread_id(thread_id),
+                    "highest_hop": highest,
+                    "max_hops": min_max,
+                    "updated_at": utc_iso(),
+                },
+            )
+        except (OSError, MailboxError):
+            pass
+
     def _lookup_thread_bounds(self, thread_id: str) -> tuple[int, int] | None:
-        """Return (max_hop_count, min_max_hops) across existing envelopes for a thread_id, if any."""
+        """Return (max_hop_count, min_max_hops) across existing envelopes for a thread_id, using O(1) cache when present."""
+        clean_tid = validate_thread_id(thread_id)
+        meta_path = self._thread_meta_path(clean_tid)
+        if meta_path.is_file():
+            try:
+                cached = json.loads(_read_text_with_retry(meta_path))
+                if isinstance(cached, dict) and cached.get("thread_id") == clean_tid:
+                    return int(cached["highest_hop"]), int(cached["max_hops"])
+            except (OSError, KeyError, ValueError, json.JSONDecodeError):
+                pass
         if not self.boxes_dir.is_dir():
             return None
         found = False
@@ -854,7 +963,7 @@ class MailboxStore:
                         data = self._load_envelope_file(p, st_dir)
                     except (OSError, json.JSONDecodeError, MailboxError):
                         continue
-                    if data.get("thread_id") != thread_id:
+                    if data.get("thread_id") != clean_tid:
                         continue
                     found = True
                     highest_hop = max(highest_hop, int(data.get("hop_count", 0)))
@@ -862,6 +971,7 @@ class MailboxStore:
                     thread_max_hops = env_max if thread_max_hops is None else min(thread_max_hops, env_max)
         if not found or thread_max_hops is None:
             return None
+        self._record_thread_bounds(clean_tid, highest_hop, thread_max_hops)
         return highest_hop, thread_max_hops
 
     def send_envelope(
@@ -937,6 +1047,7 @@ class MailboxStore:
             "created_at": utc_iso(now),
         }
         write_json_atomic(box / "unread" / f"{msg_id}.json", envelope, tmp_dir=box / "tmp")
+        self._record_thread_bounds(str(envelope["thread_id"]), effective_hop, effective_max_hops)
         out = dict(envelope)
         out["state"] = "unread"
         return out
@@ -1168,6 +1279,18 @@ class MailboxStore:
                     by_state[st] += 1
                     items.append(entry)
 
+            # Prune aged orphaned staging temp files (> 24h old) in tmp/
+            tmp_dir = box / "tmp"
+            if not dry_run and tmp_dir.is_dir():
+                tmp_cutoff = ref_now.timestamp() - 86400.0
+                for tp in tmp_dir.iterdir():
+                    if tp.is_file() and tp.name.startswith((".tmp_", ".stage_", ".claim_")):
+                        try:
+                            if tp.stat().st_mtime < tmp_cutoff:
+                                _unlink_with_retry(tp)
+                        except OSError:
+                            pass
+
         return {
             "dry_run": dry_run,
             "done_days": done_days,
@@ -1229,23 +1352,39 @@ class MailboxStore:
         return st, found, data
 
     def claim_envelope(self, agent_id: str, msg_id: str) -> dict[str, Any] | None:
-        """Atomically claim an unread envelope (unread -> claimed). Returns None if another worker claimed it."""
+        """Atomically claim an unread envelope (unread -> claimed) via hidden tmp/ staging so readers never see partial state."""
         aid = validate_agent_id(agent_id)
         clean_id = validate_message_id(msg_id, allow_json_ext=True)
         box = self.ensure_agent_box(aid)
         unread_path = box / "unread" / f"{clean_id}.json"
         claimed_path = box / "claimed" / f"{clean_id}.json"
+        stage_path = box / "tmp" / f".claim_{clean_id}_{uuid.uuid4().hex[:8]}.json"
         _ensure_within(unread_path, box / "unread", "unread envelope")
         _ensure_within(claimed_path, box / "claimed", "claimed envelope")
+        _ensure_within(stage_path, box / "tmp", "staged envelope")
         try:
-            _replace_with_retry(unread_path, claimed_path)
+            _replace_with_retry(unread_path, stage_path)
         except FileNotFoundError:
             return None
 
-        data = self._load_envelope_file(claimed_path, box / "claimed")
-        data["attempts"] = int(data.get("attempts", 0)) + 1
-        data["claimed_at"] = utc_iso()
-        write_json_atomic(claimed_path, data, tmp_dir=box / "tmp")
+        try:
+            data = json.loads(_read_text_with_retry(stage_path))
+            if not isinstance(data, dict):
+                raise MailboxError(f"Invalid envelope format in {clean_id}.json: expected JSON object.")
+            data["id"] = clean_id
+            data.setdefault("priority", "normal")
+            data.setdefault("coalesce_key", None)
+            data["attempts"] = int(data.get("attempts", 0)) + 1
+            data["claimed_at"] = utc_iso()
+            write_json_atomic(claimed_path, data, tmp_dir=box / "tmp")
+            _unlink_with_retry(stage_path)
+        except Exception:
+            if stage_path.exists() and not claimed_path.exists():
+                try:
+                    _replace_with_retry(stage_path, unread_path)
+                except OSError:
+                    pass
+            raise
         out = dict(data)
         out["state"] = "claimed"
         return out
@@ -1258,11 +1397,22 @@ class MailboxStore:
         box: Path,
         target_state: str,
     ) -> None:
+        """Atomically stage src_path to tmp/ (proving ownership), write complete JSON to dst_path, then remove stage."""
         _ensure_within(dst_path, box / target_state, "destination envelope")
         _ensure_within(src_path, box, "source envelope")
-        if src_path != dst_path:
-            _replace_with_retry(src_path, dst_path)
-        write_json_atomic(dst_path, data, tmp_dir=box / "tmp")
+        stage_path = box / "tmp" / f".stage_{dst_path.stem}_{uuid.uuid4().hex[:8]}.json"
+        _ensure_within(stage_path, box / "tmp", "staged envelope")
+        _replace_with_retry(src_path, stage_path)
+        try:
+            write_json_atomic(dst_path, data, tmp_dir=box / "tmp")
+            _unlink_with_retry(stage_path)
+        except Exception:
+            if stage_path.exists() and not dst_path.exists():
+                try:
+                    _replace_with_retry(stage_path, src_path)
+                except OSError:
+                    pass
+            raise
 
     def release_claim(
         self,
@@ -1285,6 +1435,9 @@ class MailboxStore:
         done_path = box / "done" / f"{data['id']}.json"
         if done_path.is_file():
             done_data = self._load_envelope_file(done_path, box / "done")
+            # Remove stale zombie duplicate in claimed/ or unread/ so it never loops infinitely
+            if path != done_path:
+                _unlink_with_retry(path)
             out = dict(done_data)
             out["state"] = "done"
             return out
@@ -1309,7 +1462,15 @@ class MailboxStore:
             dst = box / "unread" / f"{data['id']}.json"
             target_state = "unread"
 
-        self._transition_envelope(path, dst, data, box, target_state)
+        try:
+            self._transition_envelope(path, dst, data, box, target_state)
+        except FileNotFoundError:
+            if done_path.is_file():
+                done_data = self._load_envelope_file(done_path, box / "done")
+                out = dict(done_data)
+                out["state"] = "done"
+                return out
+            raise
         out = dict(data)
         out["state"] = target_state
         return out
@@ -1360,6 +1521,7 @@ class MailboxStore:
             done_data = self._load_envelope_file(done_path, box / "done")
             done_data["delivery"] = delivery
             write_json_atomic(done_path, done_data, tmp_dir=box / "tmp")
+            _unlink_with_retry(path)
             out = dict(done_data)
             out["state"] = "done"
             return out
@@ -1372,7 +1534,18 @@ class MailboxStore:
             dst = box / "claimed" / f"{data['id']}.json"
             target_state = "claimed"
 
-        self._transition_envelope(path, dst, data, box, target_state)
+        try:
+            self._transition_envelope(path, dst, data, box, target_state)
+        except FileNotFoundError:
+            # Woken agent concurrently ACKed (claimed -> done) during wake; update done/ without resurrecting claimed/
+            if done_path.is_file():
+                done_data = self._load_envelope_file(done_path, box / "done")
+                done_data["delivery"] = delivery
+                write_json_atomic(done_path, done_data, tmp_dir=box / "tmp")
+                out = dict(done_data)
+                out["state"] = "done"
+                return out
+            raise
         out = dict(data)
         out["state"] = target_state
         return out
@@ -1543,8 +1716,13 @@ class MailboxStore:
     ) -> dict[str, Any] | None:
         aid = validate_agent_id(agent_id)
         started_at = utc_now()
+        # Prefix cushion (5s) skips historical done/ envelopes in O(1) without opening JSON files
+        ts_prefix = (started_at - dt.timedelta(seconds=5)).strftime("%Y%m%dT%H%M%S")
+        _canon_ts_re = re.compile(r"^\d{8}T\d{6}")
         deadline = time.monotonic() + max(0.0, float(timeout))
         interval = max(0.05, float(poll_interval))
+        box = self.boxes_dir / aid
+        last_done_mtime: float | None = None
         while True:
             unread = self.list_inbox(aid, state="unread")
             for msg in unread:
@@ -1556,9 +1734,32 @@ class MailboxStore:
                         continue
                     return msg
 
-            # Also detect envelopes claimed/completed by a concurrent watcher after wait started
+            # Detect envelopes claimed/completed by a concurrent watcher after wait started (filename-pruned)
             for post_state in ("claimed", "done"):
-                for msg in self.list_inbox(aid, state=post_state):
+                st_dir = box / post_state
+                if not st_dir.is_dir():
+                    continue
+                if post_state == "done":
+                    try:
+                        cur_mtime = st_dir.stat().st_mtime
+                    except OSError:
+                        continue
+                    if last_done_mtime is not None and cur_mtime == last_done_mtime:
+                        continue
+                    last_done_mtime = cur_mtime
+                try:
+                    entries = sorted(
+                        (e.name for e in os.scandir(st_dir) if e.is_file() and e.name.endswith(".json"))
+                    )
+                except OSError:
+                    continue
+                for fname in entries:
+                    if _canon_ts_re.match(fname) and fname[:15] < ts_prefix:
+                        continue
+                    try:
+                        msg = self._load_envelope_file(st_dir / fname, st_dir)
+                    except (OSError, json.JSONDecodeError, MailboxError):
+                        continue
                     if thread_id is not None and msg.get("thread_id") != thread_id:
                         continue
                     ts_raw = msg.get("created_at") or msg.get("claimed_at") or msg.get("acked_at")
@@ -1566,6 +1767,7 @@ class MailboxStore:
                         continue
                     try:
                         if parse_utc_iso(str(ts_raw)) >= started_at:
+                            msg["state"] = post_state
                             return msg
                     except ValueError:
                         continue

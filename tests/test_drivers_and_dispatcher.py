@@ -2572,6 +2572,63 @@ def test_security_host_plane_escape_hop_bypass_redirects_and_shell_guards(
     assert len(s_tm["failed"]) == 1 and "RAW_SHELL_FOREGROUND" in s_tm["failed"][0]["error"]
 
 
+def test_atomicity_reclaim_inside_lock_sqlite_fail_closed_and_mcp_headers(tmp_path: Path) -> None:
+    import io
+    from aim_mailbox.drivers import _WSL_TMUX_CACHE, is_agy_session_idle, _probe_wsl_tmux_available
+    from aim_mailbox.mcp_stdio import serve_mcp_stdio
+
+    # 1. pulse_mailbox skips reclaim_expired_claims when agent lock is held by another worker
+    store = MailboxStore(tmp_path / "mb")
+    store.register_agent("worker", driver="command", command=[sys.executable, "-c", "print('ok')"])
+    m = store.send_envelope(from_agent="lead", to_agent="worker", body="locked", operator_approved=True)
+    store.claim_envelope("worker", m["id"])
+    # Backdate claimed_at so claim looks expired
+    c_path = store.boxes_dir / "worker" / "claimed" / f"{m['id']}.json"
+    c_data = json.loads(c_path.read_text(encoding="utf-8"))
+    c_data["claimed_at"] = "2020-01-01T00:00:00.000000Z"
+    c_path.write_text(json.dumps(c_data), encoding="utf-8")
+
+    held_tok = store.acquire_agent_lock("worker", ttl_seconds=60.0)
+    assert held_tok is not None
+    try:
+        s_locked = pulse_mailbox(store, agent_id="worker", lease_seconds=1.0)
+        assert any(d["reason"] == "AGENT_LOCK_HELD" for d in s_locked["deferred"])
+        assert c_path.is_file()  # Not reclaimed while lock is held
+    finally:
+        store.release_agent_lock("worker", held_tok)
+
+    # 2. is_agy_session_idle fails CLOSED on corrupt SQLite DB
+    corrupt_db = tmp_path / "corrupt.db"
+    corrupt_db.write_bytes(b"NOT A VALID SQLITE DATABASE")
+    assert is_agy_session_idle("conv-123", summary_db=str(corrupt_db)) is False
+
+    # 3. _WSL_TMUX_CACHE negative entry expires after TTL
+    _WSL_TMUX_CACHE["/nonexistent/wsl_ttl_test"] = (False, time.monotonic() - 120.0)
+    try:
+        assert _probe_wsl_tmux_available("/nonexistent/wsl_ttl_test") is False
+        _, refreshed_ts = _WSL_TMUX_CACHE["/nonexistent/wsl_ttl_test"]
+        assert (time.monotonic() - refreshed_ts) < 10.0
+    finally:
+        _WSL_TMUX_CACHE.pop("/nonexistent/wsl_ttl_test", None)
+
+    # 4. mcp_stdio supports Content-Type before Content-Length and caps batch size (>16 rejected)
+    ping_bytes = json.dumps({"jsonrpc": "2.0", "id": 7, "method": "ping"}).encode("utf-8")
+    hdr_in = io.BytesIO(
+        f"Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: {len(ping_bytes)}\r\n\r\n".encode("ascii")
+        + ping_bytes
+    )
+    hdr_out = io.BytesIO()
+    assert serve_mcp_stdio(hdr_in, hdr_out, mailbox_dir=tmp_path / "mb") == 0
+    assert json.loads(hdr_out.getvalue().decode("utf-8").split("\r\n\r\n", 1)[1])["id"] == 7
+
+    big_batch = json.dumps([{"jsonrpc": "2.0", "id": i, "method": "ping"} for i in range(20)]).encode("utf-8") + b"\n"
+    b_out = io.BytesIO()
+    assert serve_mcp_stdio(io.BytesIO(big_batch), b_out, mailbox_dir=tmp_path / "mb") == 0
+    b_resp = json.loads(b_out.getvalue().decode("utf-8").strip())
+    assert b_resp["error"]["code"] == -32600
+
+
+
 
 
 

@@ -188,64 +188,49 @@ def pulse_mailbox(
                     )
                 continue
 
-            store.reclaim_expired_claims(aid, lease_seconds=lease_seconds)
-
-            unread = store.list_inbox(aid, state="unread")
-            if not unread:
-                continue
-
-            valid_unread: list[dict[str, Any]] = []
-            for env in unread:
-                hop_count = int(env.get("hop_count", 0))
-                max_hops = int(env.get("max_hops", 1))
-                if hop_count < 0 or max_hops < 0 or hop_count > max_hops:
-                    if not dry_run:
-                        store.quarantine_message(
-                            aid,
-                            str(env["id"]),
-                            reason=f"MAX_HOPS_EXCEEDED ({hop_count} / {max_hops})",
-                        )
-                    summary["quarantined"].append(
-                        {"agent_id": aid, "message_id": env["id"], "reason": "MAX_HOPS_EXCEEDED"}
-                    )
-                    continue
-
-                is_initial = env.get("in_reply_to") is None
-                approved = bool(env.get("operator_approved", False)) or bool(cfg.get("allow_unapproved", False))
-                if is_initial and not approved:
-                    summary["deferred"].append(
-                        {
-                            "agent_id": aid,
-                            "message_id": env["id"],
-                            "reason": "OPERATOR_APPROVAL_REQUIRED",
-                        }
-                    )
-                    continue
-
-                valid_unread.append(env)
-
-            if not valid_unread:
-                continue
-
-            deferred_low, ready_groups, ready_leaders = _plan_priority_and_coalesce(
-                valid_unread,
-                low_batch_window=float(low_batch_window),
-                ref_now=ref_now,
-            )
-            for low_env in deferred_low:
-                summary["deferred"].append(
-                    {
-                        "agent_id": aid,
-                        "message_id": low_env["id"],
-                        "priority": "low",
-                        "reason": "LOW_PRIORITY_BATCH_WINDOW",
-                    }
-                )
-
-            if not ready_groups:
+            q_counts = store.count_box_states(aid)
+            if q_counts["unread"] == 0 and q_counts["claimed"] == 0:
                 continue
 
             if dry_run:
+                unread = store.list_inbox(aid, state="unread")
+                if not unread:
+                    continue
+                valid_unread: list[dict[str, Any]] = []
+                for env in unread:
+                    hop_count = int(env.get("hop_count", 0))
+                    max_hops = int(env.get("max_hops", 1))
+                    if hop_count < 0 or max_hops < 0 or hop_count > max_hops:
+                        summary["quarantined"].append(
+                            {"agent_id": aid, "message_id": env["id"], "reason": "MAX_HOPS_EXCEEDED"}
+                        )
+                        continue
+                    is_initial = env.get("in_reply_to") is None
+                    approved = bool(env.get("operator_approved", False)) or bool(cfg.get("allow_unapproved", False))
+                    if is_initial and not approved:
+                        summary["deferred"].append(
+                            {"agent_id": aid, "message_id": env["id"], "reason": "OPERATOR_APPROVAL_REQUIRED"}
+                        )
+                        continue
+                    valid_unread.append(env)
+                if not valid_unread:
+                    continue
+                deferred_low, ready_groups, ready_leaders = _plan_priority_and_coalesce(
+                    valid_unread,
+                    low_batch_window=float(low_batch_window),
+                    ref_now=ref_now,
+                )
+                for low_env in deferred_low:
+                    summary["deferred"].append(
+                        {
+                            "agent_id": aid,
+                            "message_id": low_env["id"],
+                            "priority": "low",
+                            "reason": "LOW_PRIORITY_BATCH_WINDOW",
+                        }
+                    )
+                if not ready_groups:
+                    continue
                 dry_superseded = [e["id"] for grp in ready_groups for e in grp[:-1]]
                 res = dispatch_wake(cfg, ready_leaders, mailbox_dir=store.root, dry_run=True, timeout=timeout)
                 disp_entry: dict[str, Any] = {
@@ -268,6 +253,63 @@ def pulse_mailbox(
             all_claimed: list[dict[str, Any]] = []
             claimed_groups: list[list[dict[str, Any]]] = []
             try:
+                # Reclaim expired leases strictly inside the per-agent lock so concurrent watchers never race
+                store.reclaim_expired_claims(aid, lease_seconds=lease_seconds)
+
+                unread = store.list_inbox(aid, state="unread")
+                if not unread:
+                    continue
+
+                valid_unread = []
+                for env in unread:
+                    hop_count = int(env.get("hop_count", 0))
+                    max_hops = int(env.get("max_hops", 1))
+                    if hop_count < 0 or max_hops < 0 or hop_count > max_hops:
+                        store.quarantine_message(
+                            aid,
+                            str(env["id"]),
+                            reason=f"MAX_HOPS_EXCEEDED ({hop_count} / {max_hops})",
+                        )
+                        summary["quarantined"].append(
+                            {"agent_id": aid, "message_id": env["id"], "reason": "MAX_HOPS_EXCEEDED"}
+                        )
+                        continue
+
+                    is_initial = env.get("in_reply_to") is None
+                    approved = bool(env.get("operator_approved", False)) or bool(cfg.get("allow_unapproved", False))
+                    if is_initial and not approved:
+                        summary["deferred"].append(
+                            {
+                                "agent_id": aid,
+                                "message_id": env["id"],
+                                "reason": "OPERATOR_APPROVAL_REQUIRED",
+                            }
+                        )
+                        continue
+
+                    valid_unread.append(env)
+
+                if not valid_unread:
+                    continue
+
+                deferred_low, ready_groups, ready_leaders = _plan_priority_and_coalesce(
+                    valid_unread,
+                    low_batch_window=float(low_batch_window),
+                    ref_now=ref_now,
+                )
+                for low_env in deferred_low:
+                    summary["deferred"].append(
+                        {
+                            "agent_id": aid,
+                            "message_id": low_env["id"],
+                            "priority": "low",
+                            "reason": "LOW_PRIORITY_BATCH_WINDOW",
+                        }
+                    )
+
+                if not ready_groups:
+                    continue
+
                 for grp in ready_groups:
                     c_grp: list[dict[str, Any]] = []
                     for env in grp:
@@ -300,7 +342,8 @@ def pulse_mailbox(
                     wake_leaders.append(leader)
 
                 def _persist_sid(new_sid: str) -> None:
-                    if not cfg.get("session_id"):
+                    live_cfg = store.get_agent(aid)
+                    if live_cfg is not None and not live_cfg.get("session_id"):
                         store.register_agent(aid, session_id=new_sid)
 
                 res = dispatch_wake(
@@ -316,7 +359,7 @@ def pulse_mailbox(
                 if status == "DELIVERED":
                     new_sid = res.get("session_id")
                     if new_sid and not cfg.get("session_id"):
-                        store.register_agent(aid, session_id=str(new_sid))
+                        _persist_sid(str(new_sid))
                     for sup_env, leader_id in superseded_pairs:
                         store.ack_message(
                             aid,
@@ -444,13 +487,17 @@ def watch_mailbox(
 ) -> int:
     cycles = 0
     sleep_sec = max(0.1, float(interval))
+    hb_cadence = max(sleep_sec, min(5.0, sleep_sec * 3.0))
+    last_hb = 0.0
     while True:
-        store.write_watcher_heartbeat(interval=sleep_sec)
+        now_mono = time.monotonic()
+        if cycles == 0 or (now_mono - last_hb) >= hb_cadence:
+            store.write_watcher_heartbeat(interval=hb_cadence)
+            last_hb = now_mono
         try:
             pulse_mailbox(store, agent_id=agent_id, timeout=timeout, low_batch_window=low_batch_window)
         except Exception as exc:
             print(f"[WATCH_ERROR] {type(exc).__name__}: {exc}", file=sys.stderr)
-        store.write_watcher_heartbeat(interval=sleep_sec)
         cycles += 1
         if max_cycles is not None and cycles >= max_cycles:
             return 0

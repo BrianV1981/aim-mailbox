@@ -32,6 +32,7 @@ _MAX_ARGS = 64
 _MAX_ARG_CHARS = 32768
 _MAX_WAIT_TIMEOUT_SEC = 120.0
 _MAX_FRAME_BYTES = 4 * 1024 * 1024
+_MAX_BATCH_REQUESTS = 16
 _SAFE_PROTO_RE = re.compile(r"^20\d{2}-\d{2}-\d{2}$")
 
 
@@ -330,27 +331,39 @@ def serve_mcp_stdio(
     default_agent: str | None = None,
 ) -> int:
     while True:
-        first_line = instream.readline()
+        first_line = instream.readline(_MAX_FRAME_BYTES + 1)
         if not first_line:
             return 0
+        if len(first_line) > _MAX_FRAME_BYTES:
+            return 1
         stripped = first_line.strip()
         if not stripped:
             continue
 
-        use_cl = stripped.lower().startswith(b"content-length:")
+        lower_first = stripped.lower()
+        use_cl = lower_first.startswith(b"content-length:") or lower_first.startswith(b"content-type:")
         if use_cl:
-            try:
-                length = int(stripped.split(b":", 1)[1].strip())
-            except ValueError:
-                return 1
-            if length < 0 or length > _MAX_FRAME_BYTES:
-                return 1
+            headers: dict[bytes, bytes] = {}
+            cur_line = stripped
             while True:
-                hdr_line = instream.readline()
+                if b":" in cur_line:
+                    k, v = cur_line.split(b":", 1)
+                    headers[k.strip().lower()] = v.strip()
+                hdr_line = instream.readline(8192)
                 if not hdr_line:
                     return 0
                 if hdr_line in (b"\r\n", b"\n"):
                     break
+                cur_line = hdr_line.strip()
+            raw_len = headers.get(b"content-length")
+            if raw_len is None:
+                return 1
+            try:
+                length = int(raw_len)
+            except ValueError:
+                return 1
+            if length < 0 or length > _MAX_FRAME_BYTES:
+                return 1
             raw_body = instream.read(length)
             if len(raw_body) < length:
                 return 0
@@ -371,6 +384,14 @@ def serve_mcp_stdio(
             continue
 
         if isinstance(parsed, list):
+            if len(parsed) > _MAX_BATCH_REQUESTS:
+                err_resp = {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32600, "message": f"Batch exceeds maximum of {_MAX_BATCH_REQUESTS} requests"},
+                }
+                _write_rpc_response(outstream, err_resp, use_content_length=use_cl)
+                continue
             batch_replies = []
             for item in parsed:
                 rep = _handle_jsonrpc_message(item, mailbox_dir=mailbox_dir, default_agent=default_agent)

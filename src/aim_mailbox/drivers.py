@@ -3,10 +3,12 @@ from __future__ import annotations
 import base64
 import http.client
 import json
+import math
 import os
 import platform
 import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -30,9 +32,12 @@ from .store import (
     validate_webhook_url,
     redact_webhook_url,
     write_json_atomic,
+    write_text_atomic,
 )
 
 _MAX_HTTP_RESPONSE_BYTES = 65536
+_MAX_RECEIPT_OUTPUT_CHARS = 8192
+_NEGATIVE_CACHE_TTL_SEC = 60.0
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -341,20 +346,25 @@ def _validate_dsh_heartbeat_confinement(dsh_hb: dict[str, Any] | None) -> tuple[
     return True, ""
 
 
-_WSL_TMUX_CACHE: dict[str, bool] = {}
+_WSL_TMUX_CACHE: dict[str, Any] = {}
 
 
 def _probe_wsl_tmux_available(wsl_bin: str) -> bool:
-    """Return True if `wsl_bin --exec tmux -V` succeeds (cached per `wsl_bin` path to avoid repeat probes)."""
+    """Return True if `wsl_bin --exec tmux -V` succeeds (negative results expire after TTL)."""
     cached = _WSL_TMUX_CACHE.get(wsl_bin)
     if cached is not None:
-        return cached
+        if isinstance(cached, tuple) and len(cached) == 2:
+            val, ts = cached
+            if val or (time.monotonic() - float(ts)) < _NEGATIVE_CACHE_TTL_SEC:
+                return bool(val)
+        else:
+            return bool(cached)
     try:
-        res = _run_capture([wsl_bin, "--exec", "tmux", "-V"], timeout=3.0)
+        res = _run_capture([wsl_bin, "--exec", "tmux", "-V"], timeout=5.0)
         ok = res.returncode == 0
     except (OSError, subprocess.SubprocessError):
         ok = False
-    _WSL_TMUX_CACHE[wsl_bin] = ok
+    _WSL_TMUX_CACHE[wsl_bin] = (ok, time.monotonic())
     return ok
 
 
@@ -622,21 +632,18 @@ _WIN_USER_ROOT_RE = re.compile(r"^([A-Za-z]):[\\/](?:[Uu]sers)[\\/]([^\\/]+)(?:[
 _WSL_USER_ROOT_RE = re.compile(r"^/mnt/([A-Za-z])/(?:[Uu]sers)/([^/]+)(?:/|$)")
 _CODEX_CLI_TOML_RE = re.compile(r"""CODEX_CLI_PATH\s*=\s*['"]([^'"]+)['"]""")
 _CODEX_APP_RES_RE = re.compile(r"""([A-Za-z]:\\+Program Files\\+WindowsApps\\+OpenAI\.Codex_[^'"]+\\+app\\+resources)""")
-_CODEX_APPX_CACHE: dict[str, str | None] = {}
+_CODEX_APPX_CACHE: dict[str, Any] = {}
 
 
-def _to_sqlite_ro_uri(db_file: str, *, immutable: bool = False) -> str:
-    norm = os.path.abspath(db_file).replace("\\", "/")
+def _to_sqlite_ro_uri(db_file: str | Path, *, immutable: bool = False) -> str:
+    norm = os.path.abspath(str(db_file)).replace("\\", "/")
     uri_path = f"/{urllib.parse.quote(norm, safe='/:')}" if re.match(r"^[A-Za-z]:/", norm) else urllib.parse.quote(norm, safe="/:")
     query = "?mode=ro&immutable=1" if immutable else "?mode=ro"
     return f"file://{uri_path}{query}"
 
 
-def _connect_sqlite_ro(db_file: str) -> sqlite3.Connection:
-    try:
-        return sqlite3.connect(_to_sqlite_ro_uri(db_file, immutable=False), uri=True, timeout=3.0)
-    except sqlite3.OperationalError:
-        return sqlite3.connect(_to_sqlite_ro_uri(db_file, immutable=True), uri=True, timeout=3.0)
+def _connect_sqlite_ro(db_file: str | Path, *, immutable: bool = False) -> sqlite3.Connection:
+    return sqlite3.connect(_to_sqlite_ro_uri(db_file, immutable=immutable), uri=True, timeout=3.0)
 
 
 def _discover_codex_home_candidates(
@@ -1006,7 +1013,13 @@ def _resolve_codex_binary(
 
     if eff_os == "nt":
         if "msix" in _CODEX_APPX_CACHE:
-            return _CODEX_APPX_CACHE["msix"]
+            cached_msix = _CODEX_APPX_CACHE["msix"]
+            if isinstance(cached_msix, tuple) and len(cached_msix) == 2:
+                val, ts = cached_msix
+                if val is not None or (time.monotonic() - float(ts)) < _NEGATIVE_CACHE_TTL_SEC:
+                    return val
+            else:
+                return cached_msix
         ps_exe = shutil.which("powershell") or r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
         found_msix: str | None = None
         if os.path.isfile(ps_exe) or shutil.which("powershell"):
@@ -1029,7 +1042,7 @@ def _resolve_codex_binary(
                         found_msix = cand_exe
             except (OSError, subprocess.SubprocessError):
                 found_msix = None
-        _CODEX_APPX_CACHE["msix"] = found_msix
+        _CODEX_APPX_CACHE["msix"] = (found_msix, time.monotonic())
         return found_msix
     return None
 
@@ -1203,9 +1216,9 @@ def resolve_latest_agy_session(
     for db_path in candidates:
         if not db_path.is_file():
             continue
-        for attempt in range(3):
+        for attempt in range(2):
             try:
-                conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=3.0)
+                conn = _connect_sqlite_ro(db_path, immutable=(attempt > 0))
                 try:
                     cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(conversation_summaries)").fetchall()}
                     if "conversation_id" not in cols or "workspace_uris" not in cols:
@@ -1237,7 +1250,7 @@ def resolve_latest_agy_session(
                         return validate_session_id(raw_cid)
                 break
             except sqlite3.OperationalError:
-                if attempt + 1 < 3:
+                if attempt == 0:
                     time.sleep(0.03)
                     continue
                 break
@@ -1374,23 +1387,29 @@ def is_agy_session_idle(session_id: str, summary_db: str | None = None, home_dir
     for db_path in candidates:
         if not db_path.is_file():
             continue
-        try:
-            conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=3.0)
+        for attempt in range(2):
             try:
-                row = conn.execute(
-                    "SELECT status, not_fully_idle FROM conversation_summaries WHERE conversation_id = ?",
-                    (clean_sid,),
-                ).fetchone()
-            finally:
-                conn.close()
-            if row is not None:
-                status_val = str(row[0] or "")
-                busy_flag = int(row[1] or 0)
-                return status_val == "CASCADE_RUN_STATUS_IDLE" and busy_flag == 0
-        except sqlite3.OperationalError:
-            return False
-        except sqlite3.Error:
-            continue
+                conn = _connect_sqlite_ro(db_path, immutable=(attempt > 0))
+                try:
+                    row = conn.execute(
+                        "SELECT status, not_fully_idle FROM conversation_summaries WHERE conversation_id = ?",
+                        (clean_sid,),
+                    ).fetchone()
+                finally:
+                    conn.close()
+                if row is not None:
+                    status_val = str(row[0] or "")
+                    busy_flag = int(row[1] or 0)
+                    return status_val == "CASCADE_RUN_STATUS_IDLE" and busy_flag == 0
+                break
+            except sqlite3.OperationalError:
+                if attempt == 0:
+                    time.sleep(0.02)
+                    continue
+                return False
+            except sqlite3.Error:
+                # Fail closed on unexpected SQLite schema/corruption errors when the DB file exists
+                return False
     return True
 
 
@@ -1494,6 +1513,12 @@ def _coerce_output_text(val: Any) -> str:
     return str(val)
 
 
+def _truncate_receipt_output(text: str, limit: int = _MAX_RECEIPT_OUTPUT_CHARS) -> str:
+    if len(text) <= limit:
+        return text
+    return f"...[truncated {len(text) - limit} chars]...\n" + text[-limit:]
+
+
 def _run_capture(
     cmd: list[str],
     *,
@@ -1502,18 +1527,56 @@ def _run_capture(
     timeout: float = 300.0,
     check: bool = False,
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        cmd,
-        cwd=cwd,
-        env=env,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=check,
-        timeout=timeout,
-    )
+    popen_kwargs: dict[str, Any] = {
+        "cwd": cwd,
+        "env": env,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        if os.name == "nt":
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=5.0,
+                )
+            except (OSError, subprocess.SubprocessError):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        try:
+            out_tail, err_tail = proc.communicate(timeout=5.0)
+        except Exception:
+            out_tail, err_tail = "", ""
+        raise subprocess.TimeoutExpired(cmd, timeout, output=out_tail, stderr=err_tail) from exc
+
+    res = subprocess.CompletedProcess(cmd, proc.returncode, stdout or "", stderr or "")
+    if check and res.returncode != 0:
+        raise subprocess.CalledProcessError(res.returncode, cmd, output=res.stdout, stderr=res.stderr)
+    return res
 
 
 def _extract_codex_session_id(raw: str) -> str | None:
@@ -1548,7 +1611,7 @@ def dispatch_wake(
         raise MailboxError(f"Unsupported driver {driver!r}; valid drivers: {', '.join(DRIVER_NAMES)}.")
 
     try:
-        return _dispatch_wake_inner(
+        res = _dispatch_wake_inner(
             agent_cfg,
             envelopes,
             driver=driver,
@@ -1557,6 +1620,12 @@ def dispatch_wake(
             timeout=timeout,
             on_session_created=on_session_created,
         )
+        if isinstance(res, dict):
+            if isinstance(res.get("stdout"), str):
+                res["stdout"] = _truncate_receipt_output(res["stdout"])
+            if isinstance(res.get("stderr"), str):
+                res["stderr"] = _truncate_receipt_output(res["stderr"])
+        return res
     except subprocess.TimeoutExpired as exc:
         cmd = exc.cmd if isinstance(exc.cmd, list) else [str(exc.cmd)]
         return {
@@ -1774,11 +1843,13 @@ def _dispatch_wake_inner(
                 headers_dsh["Authorization"] = f"Bearer {fh_tok.read().strip()}"
 
         wake_url = f"{base_url}/wake"
+        leader_id = str(envelopes[0].get("id") or "") if envelopes else ""
         wake_payload = {
             "agent_id": agent_id,
             "cwd": str(cwd) if cwd else None,
             "session_id": session_id,
             "prompt": prompt,
+            "idempotency_key": f"aim-mail:{agent_id}:{leader_id}" if leader_id else None,
         }
         try:
             req_dsh = urllib.request.Request(
@@ -2389,6 +2460,8 @@ def install_agy_sidecar(
     interval: float = 1.5,
 ) -> dict[str, Any]:
     """Install and enable an Antigravity Desktop Sidecar running `aim-mail watch` non-destructively."""
+    if not math.isfinite(float(interval)) or float(interval) <= 0:
+        raise MailboxError(f"Invalid sidecar interval {interval!r}: must be a finite positive number.")
     cfg_root = (config_dir or (Path.home() / ".gemini" / "config")).expanduser().resolve()
     clean_sidecar_id = validate_agent_id(sidecar_id)
     sidecars_root = (cfg_root / "sidecars").resolve()
@@ -2410,7 +2483,7 @@ def install_agy_sidecar(
         f"    raise SystemExit(main(['--mailbox-dir', {str(mailbox_dir)!r}, 'watch', '--interval', {str(interval)!r}]))\n"
     )
     runner_path = sidecar_dir / "sidecar_runner.py"
-    runner_path.write_text(runner_code, encoding="utf-8", newline="\n")
+    write_text_atomic(runner_path, runner_code, mode=0o600, newline="\n")
 
     sidecar_spec = {
         "command": str(py_bin),

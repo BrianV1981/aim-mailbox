@@ -12,12 +12,11 @@ from typing import Any
 
 from .store import (
     MailboxError,
-    _chmod_safe,
-    _replace_with_retry,
     _unlink_with_retry,
     resolve_mailbox_dir,
     validate_agent_id,
     write_json_atomic,
+    write_text_atomic,
 )
 
 HARNESS_NAMES = ("agy", "opencode", "codex", "grok", "dsh", "generic")
@@ -131,13 +130,7 @@ def _resolve_target_path(
 
 
 def _write_script_atomic(dst: Path, content: str, *, mode: int = 0o700) -> None:
-    dst.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    _chmod_safe(dst.parent, 0o700)
-    tmp_path = dst.parent / f".tmp_{dst.name}_{os.getpid()}"
-    tmp_path.write_text(content, encoding="utf-8", newline="\n" if os.name != "nt" else "\r\n")
-    _chmod_safe(tmp_path, mode)
-    _replace_with_retry(tmp_path, dst)
-    _chmod_safe(dst, mode)
+    write_text_atomic(dst, content, mode=mode, newline="\r\n" if os.name == "nt" else "\n")
 
 
 def _strip_codex_mcp_sections(raw_toml: str) -> tuple[str, bool]:
