@@ -985,8 +985,20 @@ def test_real_tmux_target_pane_delivery_and_exact_session_isolation(
 
     try:
         # Start two sessions where one name is a prefix of the other to verify exact '=' targeting
-        _sp.run(["tmux", "new-session", "-d", "-s", "probe-extra", "cat"], check=True, timeout=10)
-        _sp.run(["tmux", "new-session", "-d", "-s", "probe", "cat"], check=True, timeout=10)
+        _sp.run(["tmux", "new-session", "-d", "-s", "probe-extra", "exec cat"], check=True, timeout=10)
+        _sp.run(["tmux", "new-session", "-d", "-s", "probe", "exec cat"], check=True, timeout=10)
+        # Wait briefly for tmux pane foreground command to transition from startup shell to 'cat'
+        wait_cat = time.monotonic() + 3.0
+        while time.monotonic() < wait_cat:
+            cmd_chk = _sp.run(
+                ["tmux", "display-message", "-t", "=probe:", "-p", "#{pane_current_command}"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if cmd_chk.stdout.strip().lower() == "cat":
+                break
+            time.sleep(0.05)
 
         sock_chk = _sp.run(
             ["tmux", "display-message", "-t", "=probe:", "-p", "#{socket_path}"],

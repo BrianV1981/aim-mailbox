@@ -719,7 +719,8 @@ def _discover_codex_home_candidates(
 
     base_home = str(home_dir) if home_dir is not None else os.path.expanduser("~")
     sep = "\\" if eff_os == "nt" else "/"
-    _add(f"{base_home.rstrip('/\\')}{sep}.codex")
+    base_clean = base_home.rstrip("/\\")
+    _add(f"{base_clean}{sep}.codex")
     return out
 
 
