@@ -1,5 +1,11 @@
 # Memory Log
 
+## [2026-12-29] ingest | License Migration from MIT to Apache-2.0 + `NOTICE`
+- Executed Operator-commanded ecosystem license migration (`22c19ad`) via `./aim fix license-apache2` worktree and promoted to `main`:
+  - Replaced `LICENSE` with official Apache License, Version 2.0 (`Copyright 2026 Brian (@BrianV1981) — A.I.M. Ecosystem`), matching `aim-md` and `aim-mobile-backup`.
+  - Added `NOTICE` with A.I.M. Ecosystem copyright attribution and Section 6 trademark notice.
+  - Updated `pyproject.toml` (`license = "Apache-2.0"`, `license-files = ["LICENSE", "NOTICE"]`), `README.md` (badge, comparison matrix, moat #6, License section), `CHANGELOG.md` (`[Unreleased]`), and added `test_apache2_license_and_notice_metadata()` in `tests/test_cli_e2e.py` (`78/78` pytest, `twine check` + wheel `.dist-info/licenses/{LICENSE,NOTICE}` verified).
+
 ## [2026-12-28] ingest | EGM End-to-End Audit & Full Remediation of `#33`–`#36` (`MAIL-014`–`MAIL-020`) — CI & `gitleaks` Green
 - Ran a 6-lens read-only EGM end-to-end audit on `aim-mailbox`, opened GitHub issues `#33`–`#36` on Project `#15`, and received `aim-auditor` Pass 7 independent verification (`MAIL-014`–`MAIL-020`, `MISSED-01`–`04`, temporary downgrade `A+` → `C`, hold `v0.3.6`).
 - Landed all 4 remediation gates via isolated `./aim fix` worktrees (`77/77` `pytest`, zero runtime deps, zero daemons, `15` CLI verbs preserved):

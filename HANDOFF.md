@@ -44,7 +44,7 @@
 
 ## 1. PROJECT IDENTITY
 
-**A-Mail** (`aim-mailbox`, CLI `amail` / `aim-mail`, `v0.3.5` on PyPI, unreleased commits on `main` since `v0.3.5`, MIT) is a pure-Python 3.10+ stdlib (`0` runtime pip dependencies, `0` daemons, `15` CLI subcommands, canonical skill `skills/aim-mail/SKILL.md`) local JSON Maildir post office, priority wake dispatcher, mechanical DND guard, live fleet health checker, and turn-hook installer across Linux, WSL2, macOS, and Windows 11 (`13` driver entries: `agy-desktop-sidecar`, `dsh-desktop`, `codex-desktop`, `grokbot-webhook`, `agy-cli`, `opencode-http`, `grok-cli`, `muse-cli`, `codex-cli`, `vscode-chat`, `tmux`, `command`, `none`).
+**A-Mail** (`aim-mailbox`, CLI `amail` / `aim-mail`, `v0.3.5` on PyPI, unreleased commits on `main` since `v0.3.5`, Apache-2.0 + `NOTICE`) is a pure-Python 3.10+ stdlib (`0` runtime pip dependencies, `0` daemons, `15` CLI subcommands, canonical skill `skills/aim-mail/SKILL.md`) local JSON Maildir post office, priority wake dispatcher, mechanical DND guard, live fleet health checker, and turn-hook installer across Linux, WSL2, macOS, and Windows 11 (`13` driver entries: `agy-desktop-sidecar`, `dsh-desktop`, `codex-desktop`, `grokbot-webhook`, `agy-cli`, `opencode-http`, `grok-cli`, `muse-cli`, `codex-cli`, `vscode-chat`, `tmux`, `command`, `none`).
 
 - **Open Issues (`2026-12-28`, 3 total; `gh issue list --repo BrianV1981/aim-mailbox --state open --limit 50 --json number,title,labels` + `./aim projects board`):**
   - **`#30`** — `feat(drivers): add muse-cli headless wake driver (Meta Muse Code CLI) for Windows 11 + WSL2/Linux` — code merged (`1bc10da`), board says **In Progress**; blocked on Muse device sign-in for live E2E.
