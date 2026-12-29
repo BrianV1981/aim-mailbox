@@ -2,7 +2,7 @@
 
 **Zero-daemon, zero-LLM local Maildir post office, priority wake router, and cross-OS turn-hook installer for AI coding agents.**
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](pyproject.toml)
 [![Dependencies: 0](https://img.shields.io/badge/Runtime%20Deps-0%20(pure%20stdlib)-brightgreen.svg)](pyproject.toml)
 [![Platforms: Win11 | WSL2 | Linux | macOS](https://img.shields.io/badge/Platforms-Win11%20%7C%20WSL2%20%7C%20Linux%20%7C%20macOS-blue.svg)](#sharing-one-mailbox-between-native-windows-11-and-wsl2)
@@ -32,7 +32,7 @@ Many comparisons lump thin **inter-agent message buses** together with full **co
 
 | Tool / Protocol | License / Pricing | Storage & Runtime | Wake / Delivery Mechanism | Win11 NTFS ↔ WSL2 `9P` Safe? | Cross-Harness? | Where It Excels & Honest Tradeoff vs. `aim-mailbox` |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`aim-mailbox` — A-Mail (`amail` / `aim-mail`)** | **MIT (Free, OSS)** | **Pure-stdlib atomic JSON Maildir (`0` deps, `0` daemons)** | **12 native wake drivers (+ passive `none`) + `<2ms` `check --inject` hooks** | **Yes** (`os.replace` + NTFS retries) | **Yes** (`agy`, `dsh`, Codex Desktop/CLI, Grok Bot webhook, Grok Build, Muse Code CLI, OpenCode, VS Code, `tmux`, custom) | **Zero-daemon cross-OS durability, minimized Win11 Desktop Sidecar / DSH Cordis / Codex Desktop wakes, Grok Bot routine webhooks, `--dnd` & `max_hops` gates.** *Tradeoff:* single-host/shared-FS only (no built-in cloud/MQTT network relay). |
+| **`aim-mailbox` — A-Mail (`amail` / `aim-mail`)** | **Apache-2.0 (Free, OSS)** | **Pure-stdlib atomic JSON Maildir (`0` deps, `0` daemons)** | **12 native wake drivers (+ passive `none`) + `<2ms` `check --inject` hooks** | **Yes** (`os.replace` + NTFS retries) | **Yes** (`agy`, `dsh`, Codex Desktop/CLI, Grok Bot webhook, Grok Build, Muse Code CLI, OpenCode, VS Code, `tmux`, custom) | **Zero-daemon cross-OS durability, minimized Win11 Desktop Sidecar / DSH Cordis / Codex Desktop wakes, Grok Bot routine webhooks, `--dnd` & `max_hops` gates.** *Tradeoff:* single-host/shared-FS only (no built-in cloud/MQTT network relay). |
 | **[`aannoo/hcom`](https://github.com/aannoo/hcom)** | MIT (OSS) | Rust CLI + TUI + local SQLite + optional **MQTT relay** | Wraps CLI launch (`hcom claude`, `hcom agy`) + lifecycle hooks | **No** (SQLite WAL over `9P`) | **Yes** (`14` CLIs) | **Strongest terminal UX & reactive chains:** live TUI, `hcom events --idle` triggers, and cross-device MQTT relay. *Tradeoff:* requires `hcom <cli>` wrapper + SQLite; cannot wake minimized Antigravity Desktop Sidecars. |
 | **[`mcp_agent_mail_rust`](https://github.com/Dicklesworthstone/mcp_agent_mail_rust)** *(rewrote `mcp_agent_mail`)* | **Non-OSI** (MIT + OpenAI/Anthropic rider) | Rust HTTP MCP server (`:8765`) + SQLite + Tantivy + Git archive | Client MCP polling (`fetch_inbox`), `am robot` CLI, pre-commit hook | **No** (SQLite WAL + server) | MCP clients | **Richest audit archive & TUI:** 16-screen TUI, `/mail/` Web UI, advisory file leases, `build_slots`. *Tradeoff:* **47 MCP tools + 25 resources** add heavy prompt/schema overhead; resident server; non-OSI license rider. |
 | **[`AgentWorkforce/relay`](https://github.com/AgentWorkforce/relay)** | Apache-2.0 (+ Paid Desktop/Cloud) | Node 22+ / Rust + *Relaycast* daemon/cloud + *Relayfile* VFS | Auto-join workspaces, channels, DMs, threads & TypeScript *Flows* | Cloud / Daemon | **Yes** (CLIs) | **Best multi-developer team channels** + *Relayfile* webhook-to-filesystem projection. *Tradeoff:* heavier multi-service daemon/cloud stack vs. a zero-install stdlib CLI. |
@@ -67,7 +67,7 @@ If you are evaluating all-in-one orchestrators rather than a standalone message 
 3. **`<2ms` Empty-Inbox Turn Hooks + `<50ms` Fleet Diagnostics (`v0.3.1+`):** `amail check <agent> --inject --quiet` short-circuits in `<2ms` on POSIX (`<10ms` in Python `-S`) when `unread/` is empty, and `amail agents --check` probes live `tmux` foreground commands, cross-OS Windows Sidecar & DSH heartbeats (`_sidecar_heartbeat.json`, `_dsh_heartbeat.json`), DND badges, and `unread`/`claimed`/`dead` counts in `<50ms` on POSIX `ext4`.
 4. **Priority Lanes & `coalesce_key` Noise Suppression (`v0.2.0`):** Emergency `urgent` stops wake ahead of `normal` traffic, duplicate status updates sharing `--coalesce-key` collapse cleanly into one wake batch (retiring superseded `ack_required=True` envelopes to `done/` with `coalesced_into` only after `DELIVERED`), and `low` traffic batches inside bounded `--low-batch-window` windows.
 5. **Mechanical DND, Loop & Permission Guardrails (`v0.3.1`):** Enforces mechanical Do-Not-Disturb (`amail register <agent> --dnd [--dnd-ttl <sec>]`) so peer agents cannot wake protected live batches, `max_hops` thread propagation (quarantining loops to `dead/` *before* waking any LLM), fail-closed `--operator-approved` gating (`rc=2`), `0o700`/`0o600` permissions, and `defer=True` busy handling.
-6. **Zero Dependencies & ~50-Token Self-Describing Surface:** `0` runtime pip dependencies, `<= 15` CLI subcommands (`amail describe` / `aim-mail describe`), bundled canonical [`skills/aim-mail/SKILL.md`](skills/aim-mail/SKILL.md), and MIT licensing—drop it into any repo via zero-install launchers (`bin/amail`, `bin/amail.cmd`, `bin/amail.ps1`, plus `bin/aim-mail*`) with no vendor lock-in or MCP context bloat.
+6. **Zero Dependencies & ~50-Token Self-Describing Surface:** `0` runtime pip dependencies, `<= 15` CLI subcommands (`amail describe` / `aim-mail describe`), bundled canonical [`skills/aim-mail/SKILL.md`](skills/aim-mail/SKILL.md), and Apache-2.0 licensing—drop it into any repo via zero-install launchers (`bin/amail`, `bin/amail.cmd`, `bin/amail.ps1`, plus `bin/aim-mail*`) with no vendor lock-in or MCP context bloat.
 
 ---
 
@@ -375,4 +375,4 @@ Part of the open-source **[A.I.M. Ecosystem](https://github.com/BrianV1981/aim-e
 
 ## License
 
-Released under the [MIT License](LICENSE).
+Released under the [Apache License, Version 2.0](LICENSE) — Copyright 2026 Brian (`@BrianV1981`), A.I.M. Ecosystem. See [NOTICE](NOTICE) for attribution and Section 6 trademark notices.

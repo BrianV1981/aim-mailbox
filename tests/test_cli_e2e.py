@@ -945,6 +945,31 @@ def test_amail_alias_parity_and_canonical_skill_bundle(tmp_path: Path) -> None:
     assert un_res["uninstalled"] is True
 
 
+def test_apache2_license_and_notice_metadata() -> None:
+    license_txt = (REPO_ROOT / "LICENSE").read_text(encoding="utf-8")
+    assert "Apache License" in license_txt
+    assert "Version 2.0, January 2004" in license_txt
+    assert "Copyright 2026 Brian (@BrianV1981)" in license_txt
+    assert "A.I.M. Ecosystem" in license_txt
+    assert "MIT License" not in license_txt
+
+    notice_txt = (REPO_ROOT / "NOTICE").read_text(encoding="utf-8")
+    assert "Copyright 2026 Brian (@BrianV1981)" in notice_txt
+    assert "A.I.M. Ecosystem" in notice_txt
+    assert "Section 6" in notice_txt
+    assert "Trademarks:" in notice_txt
+
+    pyproject_txt = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'license = "Apache-2.0"' in pyproject_txt
+    assert 'license-files = ["LICENSE", "NOTICE"]' in pyproject_txt
+
+    readme_txt = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "License-Apache_2.0" in readme_txt
+    assert "[Apache License, Version 2.0](LICENSE)" in readme_txt
+    assert "[NOTICE](NOTICE)" in readme_txt
+    assert "License-MIT" not in readme_txt
+
+
 def test_cli_dnd_wake_fail_closed_allow_deferred_and_unmute_e2e(tmp_path: Path) -> None:
     mb = str(tmp_path / "mb")
     ran_flag = tmp_path / "dnd_ran.txt"
