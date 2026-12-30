@@ -1,5 +1,11 @@
 # Memory Log
 
+## [2026-12-30] ingest | Fixed Duplicate Ghost Doorbells on >15m Turns (`#37`) & Reloaded Live Windows 11 Sidecar
+- Diagnosed and closed `BrianV1981/aim-mailbox#37` (`c447118`, `80/80` pytest) after Operator reported agents printing final updates right before an A-Mail doorbell appeared in chat:
+  - **Root cause (empirically proven on `aim-auditor` `20261230T002713999484Z_a42bfec6.json` + 38 live fleet hits / 9 false `dead/` quarantines):** `MailboxStore.reclaim_expired_claims()` (`lease_seconds=900.0`) reclaimed *any* `claimed/` envelope older than 15 minutes — even when `delivery.status == "DELIVERED"` and the target agent was still actively working on a >15-minute turn. The Windows Sidecar `watch` loop falsely tagged `CLAIM_LEASE_EXPIRED`, bumped `attempts`, and injected a duplicate doorbell into the busy `tmux` composer, which AGY queued and popped immediately after the agent's final update.
+  - **Fix (`c447118`):** `reclaim_expired_claims()` now skips envelopes with `delivery.status == "DELIVERED"` or `read_at` set (keeping 15m reclaim strictly for undelivered claims orphaned by a crashed dispatcher); `read_message(..., mark_read=True)` stamps `read_at` on `claimed/` envelopes (`dispatcher.py` passes `mark_read=False` for internal status checks); added turn-hygiene note against in-turn polling after `--wake` to `skills/aim-mail/SKILL.md` (kept byte-identical with `src/aim_mailbox/assets/SKILL.md`); added store + dispatcher TDD tests.
+  - **Live Windows 11 Rollout:** Pruned `archive-fix/*` branch, fast-forwarded `/mnt/c/aim-mailbox`, verified `C:\Python314\python.exe` imports `C:\aim-mailbox\src\aim_mailbox\store.py` (`has_read_at_guard: True`), stopped old Sidecar `PID=28620`, and verified auto-respawn to `PID=49068` with live heartbeat in `amail agents --check`.
+
 ## [2026-12-29] ingest | License Migration from MIT to Apache-2.0 + `NOTICE`
 - Executed Operator-commanded ecosystem license migration (`22c19ad`) via `./aim fix license-apache2` worktree and promoted to `main`:
   - Replaced `LICENSE` with official Apache License, Version 2.0 (`Copyright 2026 Brian (@BrianV1981) — A.I.M. Ecosystem`), matching `aim-md` and `aim-mobile-backup`.
