@@ -370,7 +370,9 @@ def pulse_mailbox(
                         )
                     for c_env in wake_leaders:
                         # Re-check whether the woken CLI turn already ACKed or quarantined during execution
-                        current = store.read_message(aid, str(c_env["id"]), auto_ack_no_ack_required=False)
+                        current = store.read_message(
+                            aid, str(c_env["id"]), auto_ack_no_ack_required=False, mark_read=False
+                        )
                         cur_state = current.get("state")
                         if cur_state == "done":
                             store.ack_message(aid, str(c_env["id"]), delivery=res)

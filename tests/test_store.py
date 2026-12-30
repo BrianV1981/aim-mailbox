@@ -780,4 +780,50 @@ def test_atomicity_zombie_cleanup_thread_cache_wait_pruning_and_gc_tmp(tmp_path:
     assert not stale_tmp.exists()
 
 
+def test_reclaim_skips_delivered_or_read_claims_but_reclaims_crashed_undelivered(tmp_path: Path) -> None:
+    store = MailboxStore(tmp_path / "mb")
+    old_ts = utc_iso(utc_now() - dt.timedelta(hours=2))
+
+    # 1. Delivered async envelope working for >15m must NOT be reclaimed or re-woken
+    m_delivered = store.send_envelope(from_agent="lead", to_agent="worker", body="long audit", ack_required=True)
+    store.claim_envelope("worker", m_delivered["id"])
+    store.record_wake_delivery(
+        "worker",
+        m_delivered["id"],
+        {"status": "DELIVERED", "driver": "tmux", "delivered_at": old_ts},
+        auto_complete_if_no_ack=False,
+    )
+    p_delivered = store.boxes_dir / "worker" / "claimed" / f"{m_delivered['id']}.json"
+    d_delivered = json.loads(p_delivered.read_text(encoding="utf-8"))
+    d_delivered["claimed_at"] = old_ts
+    p_delivered.write_text(json.dumps(d_delivered), encoding="utf-8")
+
+    # 2. Manually claimed + read envelope (no delivery receipt) stamps read_at and must NOT be reclaimed
+    m_read = store.send_envelope(from_agent="lead", to_agent="worker", body="manual claim", ack_required=True)
+    read_res = store.read_message("worker", m_read["id"], claim=True)
+    assert read_res["state"] == "claimed"
+    assert read_res.get("read_at")
+    p_read = store.boxes_dir / "worker" / "claimed" / f"{m_read['id']}.json"
+    d_read = json.loads(p_read.read_text(encoding="utf-8"))
+    d_read["claimed_at"] = old_ts
+    p_read.write_text(json.dumps(d_read), encoding="utf-8")
+
+    # 3. Crashed-dispatcher claim (no delivery, unread) MUST still be reclaimed
+    m_crashed = store.send_envelope(from_agent="lead", to_agent="worker", body="crashed dispatch", ack_required=True)
+    store.claim_envelope("worker", m_crashed["id"])
+    p_crashed = store.boxes_dir / "worker" / "claimed" / f"{m_crashed['id']}.json"
+    d_crashed = json.loads(p_crashed.read_text(encoding="utf-8"))
+    d_crashed["claimed_at"] = old_ts
+    p_crashed.write_text(json.dumps(d_crashed), encoding="utf-8")
+
+    reclaimed = store.reclaim_expired_claims("worker", lease_seconds=30.0)
+    assert reclaimed == [m_crashed["id"]]
+    assert p_delivered.is_file()
+    assert p_read.is_file()
+    assert not p_crashed.exists()
+    assert [e["id"] for e in store.list_inbox("worker", state="unread")] == [m_crashed["id"]]
+    assert store.read_message("worker", m_delivered["id"], mark_read=False).get("last_error") is None
+
+
+
 

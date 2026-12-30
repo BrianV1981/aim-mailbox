@@ -1486,6 +1486,15 @@ class MailboxStore:
         for p in sorted(claimed_dir.glob("*.json")):
             try:
                 data = self._load_envelope_file(p, claimed_dir)
+                # Lease expiry only recovers undelivered claims orphaned by a crashed
+                # dispatcher before wake delivery completed. Never reclaim or re-wake
+                # an envelope whose wake delivery was already confirmed DELIVERED or
+                # that the target agent has already read during an in-progress turn.
+                delivery = data.get("delivery")
+                if isinstance(delivery, dict) and str(delivery.get("status") or "").upper() == "DELIVERED":
+                    continue
+                if data.get("read_at"):
+                    continue
                 claimed_at = parse_utc_iso(data["claimed_at"]) if data.get("claimed_at") else None
                 expired = (
                     (now - claimed_at).total_seconds() >= lease_seconds
@@ -1558,19 +1567,36 @@ class MailboxStore:
         claim: bool = False,
         ack: bool = False,
         auto_ack_no_ack_required: bool = True,
+        mark_read: bool = True,
     ) -> dict[str, Any]:
         aid = validate_agent_id(agent_id)
-        st, _, data = self._find_envelope(aid, msg_id_or_prefix)
+        st, path, data = self._find_envelope(aid, msg_id_or_prefix)
         msg_id = str(data["id"])
         if ack:
             return self.ack_message(aid, msg_id)
         if claim and st == "unread":
             claimed = self.claim_envelope(aid, msg_id)
             if claimed is not None:
-                return claimed
-            st, _, data = self._find_envelope(aid, msg_id)
+                st = "claimed"
+                data = claimed
+                path = self.boxes_dir / aid / "claimed" / f"{msg_id}.json"
+            else:
+                st, path, data = self._find_envelope(aid, msg_id)
         if auto_ack_no_ack_required and not claim and st in ("unread", "claimed") and not data.get("ack_required", True):
             return self.ack_message(aid, msg_id, note="Auto-acknowledged on read (ack_required=false)")
+        if mark_read and st == "claimed" and not data.get("read_at"):
+            box = self.boxes_dir / aid
+            done_path = box / "done" / f"{msg_id}.json"
+            if path.is_file() and not done_path.is_file():
+                data = dict(data)
+                data.pop("state", None)
+                data["read_at"] = utc_iso()
+                try:
+                    write_json_atomic(path, data, tmp_dir=box / "tmp")
+                    if done_path.is_file():
+                        _unlink_with_retry(path)
+                except OSError:
+                    pass
         out = dict(data)
         out["state"] = st
         return out

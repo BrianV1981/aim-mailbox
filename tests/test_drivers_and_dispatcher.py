@@ -2714,6 +2714,52 @@ def test_driver_parity_tmux_agy_ellipsized_verify_muse_target_row2_and_mntc_affi
     assert check_driver_host_affinity({"driver": "muse-cli", "host_os": "posix"}, host_os="posix") is None
 
 
+def test_pulse_does_not_rewake_aged_delivered_async_envelope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import datetime as dt
+    from aim_mailbox.store import utc_iso, utc_now
+
+    store = MailboxStore(tmp_path / "mb")
+    store.register_agent("auditor", driver="tmux", tmux_session="auditor")
+    m = store.send_envelope(
+        from_agent="lead",
+        to_agent="auditor",
+        body="18-minute baseline audit",
+        ack_required=True,
+        operator_approved=True,
+    )
+
+    wake_calls: list[list[str]] = []
+
+    def fake_dispatch(cfg, envelopes, **kwargs):
+        wake_calls.append([e["id"] for e in envelopes])
+        return {"status": "DELIVERED", "driver": "tmux", "returncode": 0, "delivered_at": utc_iso()}
+
+    monkeypatch.setattr("aim_mailbox.dispatcher.check_driver_host_affinity", lambda *a, **kw: None)
+    monkeypatch.setattr("aim_mailbox.dispatcher.dispatch_wake", fake_dispatch)
+
+    # First pulse delivers cleanly and leaves async ack_required=True envelope in claimed/
+    s1 = pulse_mailbox(store, agent_id="auditor", lease_seconds=30.0)
+    assert len(s1["dispatched"]) == 1
+    assert len(wake_calls) == 1
+
+    # Simulate 20 minutes passing while auditor is still mid-turn (exceeding 15m lease_seconds)
+    c_path = store.boxes_dir / "auditor" / "claimed" / f"{m['id']}.json"
+    assert c_path.is_file()
+    c_data = json.loads(c_path.read_text(encoding="utf-8"))
+    c_data["claimed_at"] = utc_iso(utc_now() - dt.timedelta(minutes=20))
+    c_path.write_text(json.dumps(c_data), encoding="utf-8")
+
+    # Subsequent pulse must NOT expire lease, must NOT re-wake, and must preserve attempts == 1
+    s2 = pulse_mailbox(store, agent_id="auditor", lease_seconds=30.0)
+    assert s2["dispatched"] == []
+    assert len(wake_calls) == 1
+    assert c_path.is_file()
+    after = json.loads(c_path.read_text(encoding="utf-8"))
+    assert after["attempts"] == 1
+    assert after.get("last_error") is None
+
+
+
 
 
 

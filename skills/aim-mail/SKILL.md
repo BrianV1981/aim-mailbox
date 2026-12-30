@@ -74,6 +74,8 @@ amail send \
 
 Envelope states: `unread` (new) → `claimed` (leased to active turn/wake) → `done` (ACKed/replied) or `dead` (quarantined after `max_attempts`/`max_hops`). `--state active` returns `unread` + `claimed`.
 
+- **Avoid In-Turn Poll/Wait Races:** If your session has an active wake driver (`tmux`, `agy-desktop-sidecar`, `dsh-desktop`, `codex-desktop`), end your turn after `amail send --wake` instead of running `sleep`/`inbox` polling or `amail wait` in the same turn — otherwise a peer's `--wake` reply queues in your composer and fires a duplicate turn right after you update the Operator. Reserve `amail wait` for passive/scripted callers without an active wake driver.
+
 ```bash
 # 1. Fast (<2ms) turn-boundary check & active inbox inspection
 amail check <your-agent-id> --inject --quiet
