@@ -2402,6 +2402,24 @@ def _dispatch_wake_inner(
                 "stderr": f"RAW_SHELL_FOREGROUND: target tmux pane '{pane_target}' is running raw shell '{pane_cmd}'.",
                 "delivered_at": utc_iso(),
             }
+        pre_cmd = [*tmux_prefix, "capture-pane", "-t", pane_target, "-p", "-J", "-S", "-20"]
+        pre_cap = _run_capture(pre_cmd, timeout=5)
+        before_out = pre_cap.stdout or "" if pre_cap.returncode == 0 else ""
+        if _has_live_watcher(mailbox_dir):
+            is_busy, busy_reason = _is_tmux_pane_busy(before_out)
+            if is_busy:
+                return {
+                    "status": "BUSY_DEFERRED",
+                    "driver": driver,
+                    "command": pre_cmd,
+                    "returncode": 0,
+                    "stdout": before_out[-600:] if before_out else "",
+                    "stderr": (
+                        f"BUSY_DEFERRED: target tmux pane '{pane_target}' is mid-turn "
+                        f"({busy_reason}); live watcher will deliver when idle."
+                    ),
+                    "delivered_at": utc_iso(),
+                }
         _run_capture(plan[1], check=True, timeout=10)
         _run_capture(plan[2], check=True, timeout=10)
         time.sleep(0.15)
@@ -2428,9 +2446,28 @@ def _dispatch_wake_inner(
                         return True
             return False
 
+        has_all_ids = all(_cap_has_msg_id(cap_out, mid) for mid in msg_ids)
+        if not has_all_ids and not unsubmitted_composer:
+            after_q = _queued_aim_mail_lines(cap_out)
+            before_q = _queued_aim_mail_lines(before_out)
+            has_queue_hint = (
+                "press up to edit queued messages" in cap_out.lower()
+                or "(alt+m" in cap_out.lower()
+            )
+            narrow_queued_ok = (
+                has_queue_hint
+                and bool(after_q)
+                and (
+                    len(after_q) > len(before_q)
+                    or "press up to edit queued messages" not in before_out.lower()
+                )
+            )
+        else:
+            narrow_queued_ok = False
+
         verified = (
             (sub.returncode == 0)
-            and all(_cap_has_msg_id(cap_out, mid) for mid in msg_ids)
+            and (has_all_ids or narrow_queued_ok)
             and not unsubmitted_composer
         )
         return {
@@ -2624,6 +2661,59 @@ def uninstall_agy_sidecar(
         "removed_config": removed_config,
         "removed_dir": removed_dir,
     }
+
+
+_TMUX_SPINNER_BUSY_RE = re.compile(
+    r"^\s*[\u2801-\u28ff]\s+(?:Working|Generating|Thinking|Running|\d+/\d+\s+steps\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_tmux_pane_busy(cap_out: str) -> tuple[bool, str]:
+    """Detect whether an interactive CLI tmux pane (e.g. AGY CLI) is actively mid-turn."""
+    lines = [ln.strip() for ln in (cap_out or "").splitlines() if ln.strip()]
+    if not lines:
+        return False, ""
+    tail_footer = lines[-2:]
+    # Explicit idle footer wins even if prior model output quoted busy strings above the composer.
+    for ln in tail_footer:
+        if "? for shortcuts" in ln.lower():
+            return False, ""
+    for ln in tail_footer:
+        low = ln.lower()
+        if "esc to cancel" in low:
+            return True, "footer shows 'esc to cancel' (active turn)"
+        if "press up to edit queued messages" in low:
+            return True, "footer shows 'Press up to edit queued messages' (active turn with queued input)"
+    for ln in lines[-12:]:
+        if _TMUX_SPINNER_BUSY_RE.match(ln):
+            return True, f"active turn spinner ({ln[:60]})"
+    return False, ""
+
+
+def _has_live_watcher(mailbox_dir: Path | str | None) -> bool:
+    """Return True if a Sidecar or `amail watch` loop has a fresh heartbeat for `mailbox_dir`."""
+    if not mailbox_dir:
+        return False
+    try:
+        st = MailboxStore(mailbox_dir)
+        for is_sidecar in (True, False):
+            hb = st.read_watcher_heartbeat(sidecar=is_sidecar)
+            if hb and hb.get("fresh"):
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _queued_aim_mail_lines(text: str) -> list[str]:
+    """Extract AGY CLI TUI queued-doorbell preview lines (including narrow-pane ellipsized lines)."""
+    out: list[str] = []
+    for ln in (text or "").splitlines():
+        s = ln.strip()
+        if "[AIM-MAIL" in s and (s.startswith("▸") or "(alt+m" in s.lower()) and ("..." in s or "…" in s):
+            out.append(s)
+    return out
 
 
 _SHELL_PANE_CMDS = frozenset({"bash", "zsh", "sh", "dash", "fish", "ksh", "csh", "tcsh", "pwsh", "powershell", "cmd.exe"})

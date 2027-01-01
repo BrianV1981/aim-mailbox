@@ -524,6 +524,8 @@ def test_tmux_driver_sends_enter_only_never_escape(tmp_path: Path) -> None:
         (
             "import json, sys\n"
             "from pathlib import Path\n"
+            "if hasattr(sys.stdout, 'reconfigure'):\n"
+            "    sys.stdout.reconfigure(encoding='utf-8')\n"
             f"log_p = Path({str(calls_log)!r})\n"
             "args = sys.argv[1:]\n"
             "with log_p.open('a', encoding='utf-8') as f:\n"
@@ -691,6 +693,8 @@ def test_woken_active_inbox_multi_message_tmux_command_and_swallowed_enter(tmp_p
         (
             "import json, sys\n"
             "from pathlib import Path\n"
+            "if hasattr(sys.stdout, 'reconfigure'):\n"
+            "    sys.stdout.reconfigure(encoding='utf-8')\n"
             f"log_p = Path({str(calls_log)!r})\n"
             "args = sys.argv[1:]\n"
             "with log_p.open('a', encoding='utf-8') as f:\n"
@@ -2757,6 +2761,97 @@ def test_pulse_does_not_rewake_aged_delivered_async_envelope(tmp_path: Path, mon
     after = json.loads(c_path.read_text(encoding="utf-8"))
     assert after["attempts"] == 1
     assert after.get("last_error") is None
+
+
+def test_tmux_busy_pane_deferral_with_live_watcher_and_narrow_pane_verify(tmp_path: Path) -> None:
+    from aim_mailbox.drivers import _is_tmux_pane_busy
+
+    # 1. Unit checks for _is_tmux_pane_busy (explicit idle footer beats quoted busy text above)
+    idle_with_quotes = (
+        "When busy AGY shows 'esc to cancel' and ⢿ Running command...\n"
+        "──────────────────────────────────────\n"
+        ">\n"
+        "──────────────────────────────────────\n"
+        "? for shortcuts       auto · Gemini Neon · high\n"
+    )
+    assert _is_tmux_pane_busy(idle_with_quotes)[0] is False
+    assert _is_tmux_pane_busy("⢿ Running command...\n───\n>\n───\nesc to cancel   auto\n")[0] is True
+    assert _is_tmux_pane_busy("▸ [AIM-MAIL from:a ...\n───\n>\n───\n  Press up to edit queued messages\n")[0] is True
+    assert _is_tmux_pane_busy("⡷ 2/5 steps · Generating...\n───\n>\n")[0] is True
+    assert _is_tmux_pane_busy("plain prompt\n> \n")[0] is False
+
+    # 2. With a fresh watcher heartbeat, a busy tmux pane returns BUSY_DEFERRED with 0 paste calls;
+    #    once the pane flips to idle (`? for shortcuts`), the next pulse delivers cleanly.
+    state_file = tmp_path / "pane_state.txt"
+    calls_log = tmp_path / "busy_tmux_calls.jsonl"
+    state_file.write_text("busy", encoding="utf-8")
+    fake_tmux = _make_fake_cli(
+        tmp_path,
+        "fake_tmux_busy",
+        (
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            "if hasattr(sys.stdout, 'reconfigure'):\n"
+            "    sys.stdout.reconfigure(encoding='utf-8')\n"
+            f"log_p = Path({str(calls_log)!r})\n"
+            f"state_p = Path({str(state_file)!r})\n"
+            "args = sys.argv[1:]\n"
+            "with log_p.open('a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps(args) + '\\n')\n"
+            "if args and args[0] == 'display-message':\n"
+            "    print('agy.real')\n"
+            "elif args and args[0] == 'capture-pane':\n"
+            "    mode = state_p.read_text(encoding='utf-8').strip()\n"
+            "    if mode == 'busy':\n"
+            "        print('⢿ Running command...\\n───\\n>\\n───\\nesc to cancel   auto')\n"
+            "    elif mode == 'idle':\n"
+            "        pasted = [json.loads(l)[-1] for l in log_p.read_text(encoding='utf-8').splitlines() if json.loads(l)[0] == 'set-buffer']\n"
+            "        if pasted:\n"
+            "            print(pasted[-1])\n"
+            "        print('───\\n>\\n───\\n? for shortcuts   auto')\n"
+            "    elif mode == 'narrow_busy':\n"
+            "        pasted = [json.loads(l)[-1] for l in log_p.read_text(encoding='utf-8').splitlines() if json.loads(l)[0] == 'set-buffer']\n"
+            "        if pasted:\n"
+            "            print('⠏ 2/5 steps · Writing...\\n▸ [AIM-MAIL from:peer-bot reply_t...\\n───\\n>\\n───\\n  Press up to edit queued messages')\n"
+            "        else:\n"
+            "            print('⠏ 2/5 steps · Writing...\\n───\\n>\\n───\\nesc to cancel   auto')\n"
+        ),
+    )
+
+    store = MailboxStore(tmp_path / "mb")
+    store.write_watcher_heartbeat(interval=1.5, sidecar=True)
+    store.register_agent("worker-busy", driver="tmux", binary=str(fake_tmux), tmux_session="worker-busy")
+    m = store.send_envelope(from_agent="peer-bot", to_agent="worker-busy", body="wave 15 done", operator_approved=True)
+
+    s_busy = pulse_mailbox(store, agent_id="worker-busy")
+    assert s_busy["dispatched"] == []
+    assert any(d["reason"] == "BUSY_DEFERRED" for d in s_busy["deferred"])
+    logged_busy = [json.loads(ln)[0] for ln in calls_log.read_text(encoding="utf-8").splitlines()]
+    assert "set-buffer" not in logged_busy
+    assert "paste-buffer" not in logged_busy
+    unread_after_busy = store.list_inbox("worker-busy", state="unread")
+    assert len(unread_after_busy) == 1
+    assert unread_after_busy[0]["id"] == m["id"]
+    assert unread_after_busy[0]["attempts"] == 0
+
+    # Flip pane to idle -> next pulse delivers cleanly
+    state_file.write_text("idle", encoding="utf-8")
+    s_idle = pulse_mailbox(store, agent_id="worker-busy")
+    assert len(s_idle["dispatched"]) == 1
+    assert s_idle["dispatched"][0]["result"]["status"] == "DELIVERED"
+
+    # 3. Without a live watcher heartbeat, pasting into a narrow busy pane recognizes
+    #    the newly-queued ellipsized `▸ [AIM-MAIL from:...` line instead of throwing VERIFY_FAIL.
+    mb_nowatch = MailboxStore(tmp_path / "mb_nowatch")
+    calls_log.unlink()
+    state_file.write_text("narrow_busy", encoding="utf-8")
+    mb_nowatch.register_agent("worker-narrow", driver="tmux", binary=str(fake_tmux), tmux_session="worker-narrow")
+    mb_nowatch.send_envelope(from_agent="peer-bot", to_agent="worker-narrow", body="wave 15 narrow", operator_approved=True)
+    s_narrow = pulse_mailbox(mb_nowatch, agent_id="worker-narrow")
+    assert len(s_narrow["dispatched"]) == 1
+    assert s_narrow["dispatched"][0]["result"]["status"] == "DELIVERED"
+    assert s_narrow["failed"] == []
+
 
 
 
