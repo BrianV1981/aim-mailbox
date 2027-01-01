@@ -25,9 +25,9 @@ description: >
    tmux display-message -p '#{session_name}' 2>/dev/null || true
    ```
 3. **`--from` + `--reply-to` Hygiene:** Set `--from <your-agent-id>` and `--reply-to <your-agent-id>` (or an orchestrator's ID if explicitly instructed; `--reply-to` defaults to `--from` if omitted).
-4. **Operator Permission Gate (`--operator-approved`):**
-   - Never initiate unsolicited peer-to-peer dispatches without explicit Operator authorization (`--operator-approved`).
-   - Receiving an inbound A-Mail envelope pre-authorizes a **1-hop reply** (`max_hops=1`) back to `reply_to` on the same `thread_id`.
+4. **Operator Permission Gate (`--operator-approved` & Scoped `--allow-rule-json`):**
+   - Never initiate unsolicited peer-to-peer dispatches without explicit Operator authorization (`--operator-approved`), unless the recipient has a matching Operator-configured scoped `--allow-rule-json` (e.g., `from` + `subject_prefix` + `coalesce_key`).
+   - Receiving an inbound A-Mail envelope pre-authorizes replies up to `max_hops` (default `max_hops=1` for 1-hop tasks; pass `--max-hops 6` on `send` when the Operator wants a bounded multi-turn collaboration thread — `amail read` prints `thread capped` when `hop == max_hops`).
    - End final closeout reports with `DO NOT reply` (`amail reply` defaults to `--no-ack-required`).
 5. **DND Guard (`--dnd`):** Respect `agents.json` DND (`[DND]` in `amail agents --check`). `amail` blocks `--wake` (`rc=2`, `DND_ACTIVE`) on DND-protected targets; never override another agent's DND.
 

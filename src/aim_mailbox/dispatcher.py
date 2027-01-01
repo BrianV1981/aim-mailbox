@@ -10,6 +10,7 @@ from .store import (
     PRIORITY_RANK,
     MailboxStore,
     is_agent_dnd,
+    is_envelope_approved,
     parse_utc_iso,
     utc_now,
     validate_agent_id,
@@ -164,9 +165,7 @@ def pulse_mailbox(
                             {"agent_id": aid, "message_id": env["id"], "reason": "MAX_HOPS_EXCEEDED"}
                         )
                         continue
-                    is_initial = env.get("in_reply_to") is None
-                    approved = bool(env.get("operator_approved", False)) or bool(cfg.get("allow_unapproved", False))
-                    if is_initial and not approved:
+                    if not is_envelope_approved(env, cfg):
                         summary["deferred"].append(
                             {
                                 "agent_id": aid,
@@ -275,9 +274,7 @@ def pulse_mailbox(
                         )
                         continue
 
-                    is_initial = env.get("in_reply_to") is None
-                    approved = bool(env.get("operator_approved", False)) or bool(cfg.get("allow_unapproved", False))
-                    if is_initial and not approved:
+                    if not is_envelope_approved(env, cfg):
                         summary["deferred"].append(
                             {
                                 "agent_id": aid,

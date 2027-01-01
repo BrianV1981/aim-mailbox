@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import http.client
 import json
 import math
@@ -148,14 +149,22 @@ def build_grokbot_webhook_payload(
     effective_prompt = (
         prompt if prompt is not None else build_wake_prompt(agent_id, envelopes, mailbox_dir, driver="grokbot-webhook")
     )
+    enriched_envelopes: list[dict[str, Any]] = []
+    for env in envelopes:
+        item = dict(env)
+        body_bytes = str(item.get("body") or "").encode("utf-8")
+        item["body_bytes"] = len(body_bytes)
+        item["body_sha256"] = hashlib.sha256(body_bytes).hexdigest()
+        enriched_envelopes.append(item)
     return {
         "event": "aim-mail.wake",
         "agent_id": safe_agent,
         "message_ids": safe_ids,
         "count": len(envelopes),
+        "bodies_complete": True,
         "prompt": effective_prompt,
         "mailbox_dir": str(mailbox_dir),
-        "envelopes": [dict(e) for e in envelopes],
+        "envelopes": enriched_envelopes,
     }
 
 

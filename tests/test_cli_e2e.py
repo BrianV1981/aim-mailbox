@@ -1688,4 +1688,65 @@ def test_packaging_lazy_init_fast_path_pipe_nonblocking_and_mcp_subprocess(tmp_p
         assert r_agy_fast.stdout.strip() == "{}"
 
 
+def test_cli_bom_body_file_scoped_allow_rule_and_thread_capped_notice(tmp_path: Path) -> None:
+    mb = str(tmp_path / "mb")
+
+    # 1. --body-file strips UTF-8 BOM (PowerShell 5.1 Set-Content -Encoding UTF8)
+    bom_file = tmp_path / "ps51_bom.txt"
+    bom_file.write_bytes(b"\xef\xbb\xbfLine one\nArrow: a -> b\n")
+    r_reg = _run_cli(
+        "register", "worker",
+        "--driver", "command",
+        "--command-json", json.dumps([sys.executable, "-c", "print('ok')"]),
+        "--allow-rule-json", json.dumps({"from": "qa-bot", "subject_prefix": "[QA-REPORT]", "coalesce_key": "nightly-qa", "require_no_ack": True}),
+        "--mailbox-dir", mb,
+        "--json",
+    )
+    assert r_reg.returncode == 0, r_reg.stderr
+    reg_data = json.loads(r_reg.stdout)
+    assert len(reg_data["allow_rules"]) == 1
+
+    # Unapproved send matching scoped rule wakes cleanly with rc=0 and strips BOM
+    r_send = _run_cli(
+        "send",
+        "--mailbox-dir", mb,
+        "--from", "qa-bot",
+        "--to", "worker",
+        "--subject", "[QA-REPORT] BOM test",
+        "--body-file", str(bom_file),
+        "--coalesce-key", "nightly-qa",
+        "--no-ack-required",
+        "--wake",
+        "--json",
+    )
+    assert r_send.returncode == 0, r_send.stderr
+    sent = json.loads(r_send.stdout)
+    assert sent["body"] == "Line one\nArrow: a -> b"
+    assert not sent["body"].startswith("\ufeff")
+
+    # 2. `amail read` shows thread-capped hint at hop 1/1, and omits it at hop 0/1
+    r_init = _run_cli("send", "--mailbox-dir", mb, "--from", "lead", "--to", "peer", "--body", "hi", "--json")
+    assert r_init.returncode == 0
+    m0 = json.loads(r_init.stdout)
+
+    r_read0 = _run_cli("read", "peer", m0["id"], "--mailbox-dir", mb)
+    assert r_read0.returncode == 0
+    assert "(hop 0/1)" in r_read0.stdout
+    assert "thread capped" not in r_read0.stdout
+
+    r_rep = _run_cli("reply", "peer", m0["id"], "--body", "reply back", "--mailbox-dir", mb, "--json")
+    assert r_rep.returncode == 0
+    m1 = json.loads(r_rep.stdout)
+
+    r_read1 = _run_cli("read", "lead", m1["id"], "--mailbox-dir", mb)
+    assert r_read1.returncode == 0
+    assert "(hop 1/1 — thread capped; start a new thread to continue)" in r_read1.stdout
+
+    # 3. --clear-allow-rules clears rules via CLI
+    r_clr = _run_cli("register", "worker", "--clear-allow-rules", "--mailbox-dir", mb, "--json")
+    assert r_clr.returncode == 0
+    assert "allow_rules" not in json.loads(r_clr.stdout)
+
+
+
 

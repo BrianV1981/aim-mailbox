@@ -16,6 +16,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "install_agy_sidecar": (".drivers", "install_agy_sidecar"),
     "install_dsh_plugin": (".dsh_plugin", "install_dsh_plugin"),
     "is_agent_dnd": (".store", "is_agent_dnd"),
+    "is_envelope_approved": (".store", "is_envelope_approved"),
     "pulse_mailbox": (".dispatcher", "pulse_mailbox"),
     "resolve_latest_agy_session": (".drivers", "resolve_latest_agy_session"),
     "resolve_latest_codex_session": (".drivers", "resolve_latest_codex_session"),

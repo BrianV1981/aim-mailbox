@@ -79,7 +79,7 @@ def _read_regular_utf8_file(path_str: str, *, flag_name: str, max_bytes: int = M
     if len(raw) > max_bytes:
         raise MailboxError(f"{flag_name} exceeds maximum size of {max_bytes} bytes.")
     try:
-        return raw.decode("utf-8", errors="strict")
+        return raw.decode("utf-8-sig", errors="strict")
     except UnicodeDecodeError as exc:
         raise MailboxError(f"{flag_name} must be valid UTF-8: {exc}") from exc
 
@@ -146,6 +146,19 @@ def cmd_register(args: argparse.Namespace) -> int:
     if webhook_key_file is not None:
         webhook_key_val = _read_regular_utf8_file(str(webhook_key_file), flag_name="--webhook-key-file", max_bytes=8192).strip()
 
+    allow_rules_list: list[dict[str, Any]] | None = None
+    raw_rules = getattr(args, "allow_rules_json", None)
+    if raw_rules:
+        allow_rules_list = []
+        for idx, raw_rule in enumerate(raw_rules, 1):
+            try:
+                parsed_rule = json.loads(raw_rule)
+                if not isinstance(parsed_rule, dict):
+                    raise ValueError("must be a JSON object")
+                allow_rules_list.append(parsed_rule)
+            except ValueError as exc:
+                raise MailboxError(f"Invalid --allow-rule-json #{idx}: {exc}") from exc
+
     entry = store.register_agent(
         args.agent,
         driver=args.driver,
@@ -160,6 +173,8 @@ def cmd_register(args: argparse.Namespace) -> int:
         binary=args.binary,
         summary_db=args.summary_db,
         allow_unapproved=args.allow_unapproved,
+        allow_rules=allow_rules_list,
+        clear_allow_rules=bool(getattr(args, "clear_allow_rules", False)),
         dangerously_skip_permissions=args.dangerously_skip_permissions,
         dnd=args.dnd,
         dnd_ttl=args.dnd_ttl,
@@ -436,9 +451,12 @@ def cmd_read(args: argparse.Namespace) -> int:
     if args.json:
         _emit(msg, True)
         return 0
+    hop_count = int(msg.get("hop_count", 0))
+    max_hops = int(msg.get("max_hops", 1))
+    hop_suffix = " — thread capped; start a new thread to continue" if hop_count >= max_hops else ""
     lines = [
         f"ID:        {msg['id']} [{msg['state'].upper()}]",
-        f"Thread:    {msg['thread_id']} (hop {msg.get('hop_count', 0)}/{msg.get('max_hops', 1)})",
+        f"Thread:    {msg['thread_id']} (hop {hop_count}/{max_hops}{hop_suffix})",
         f"Priority:  {msg.get('priority', 'normal')}",
         f"From:      {msg['from']} (reply_to: {msg.get('reply_to', msg['from'])})",
         f"To:        {msg['to']}",
@@ -845,6 +863,21 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="Allow pulse dispatch for initial messages without --operator-approved",
+    )
+    p_reg.add_argument(
+        "--allow-rule-json",
+        dest="allow_rules_json",
+        action="append",
+        default=None,
+        help=(
+            "Repeatable JSON object defining a scoped initial-dispatch allow rule "
+            "(e.g. '{\"from\":\"project-qa\",\"subject_prefix\":\"[QA-REPORT]\",\"coalesce_key\":\"nightly-qa\",\"require_no_ack\":true}')"
+        ),
+    )
+    p_reg.add_argument(
+        "--clear-allow-rules",
+        action="store_true",
+        help="Remove all scoped allow_rules from this agent",
     )
     p_reg.add_argument(
         "--dangerously-skip-permissions",

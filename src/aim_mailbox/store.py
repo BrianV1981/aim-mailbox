@@ -155,6 +155,74 @@ def validate_tmux_session(raw: str) -> str:
     return cleaned
 
 
+_ALLOW_RULE_KEYS = frozenset({"from", "subject_prefix", "coalesce_key", "require_no_ack"})
+
+
+def validate_allow_rule(rule: Any) -> dict[str, Any]:
+    """Validate a scoped sender allow-rule for unattended initial dispatches (fail-closed)."""
+    if not isinstance(rule, dict):
+        raise MailboxError("Each allow_rule must be a JSON object.")
+    unknown = set(rule.keys()) - _ALLOW_RULE_KEYS
+    if unknown:
+        raise MailboxError(f"Unknown allow_rule field(s): {sorted(unknown)}")
+    if "from" not in rule or not isinstance(rule["from"], str) or not rule["from"].strip():
+        raise MailboxError("allow_rule requires a non-empty 'from' agent ID.")
+    out: dict[str, Any] = {"from": validate_agent_id(rule["from"])}
+    if "subject_prefix" in rule and rule["subject_prefix"] is not None:
+        prefix = validate_subject(rule["subject_prefix"])
+        if not prefix:
+            raise MailboxError("allow_rule 'subject_prefix' must be non-empty when provided.")
+        out["subject_prefix"] = prefix
+    if "coalesce_key" in rule and rule["coalesce_key"] is not None:
+        ck = str(rule["coalesce_key"]).strip()
+        if not ck or len(ck) > 128 or any(ord(ch) < 32 or ord(ch) == 127 for ch in ck):
+            raise MailboxError("allow_rule 'coalesce_key' must be 1-128 printable characters.")
+        out["coalesce_key"] = ck
+    if "require_no_ack" in rule and rule["require_no_ack"] is not None:
+        if not isinstance(rule["require_no_ack"], bool):
+            raise MailboxError("allow_rule 'require_no_ack' must be a boolean.")
+        if rule["require_no_ack"]:
+            out["require_no_ack"] = True
+    return out
+
+
+def is_envelope_approved(env: dict[str, Any], agent_cfg: dict[str, Any] | None) -> bool:
+    """Return True if an envelope is authorized to wake `agent_cfg` (reply, operator-approved, or matching allow_rule)."""
+    if env.get("in_reply_to") is not None:
+        return True
+    if bool(env.get("operator_approved", False)):
+        return True
+    if not isinstance(agent_cfg, dict):
+        return False
+    if bool(agent_cfg.get("allow_unapproved", False)):
+        return True
+    rules = agent_cfg.get("allow_rules")
+    if not isinstance(rules, list) or not rules:
+        return False
+    try:
+        sender_id = validate_agent_id(str(env.get("from") or ""))
+    except MailboxError:
+        return False
+    subject = str(env.get("subject") or "")
+    ck = str(env.get("coalesce_key") or "").strip()
+    ack_required = bool(env.get("ack_required", True))
+    for raw_rule in rules:
+        try:
+            rule = validate_allow_rule(raw_rule)
+        except MailboxError:
+            continue
+        if rule["from"] != sender_id:
+            continue
+        if "subject_prefix" in rule and not subject.startswith(rule["subject_prefix"]):
+            continue
+        if "coalesce_key" in rule and ck != rule["coalesce_key"]:
+            continue
+        if rule.get("require_no_ack") and ack_required:
+            continue
+        return True
+    return False
+
+
 def validate_env_var_name(raw: str) -> str:
     """Validate an environment variable identifier (empty string clears it)."""
     if not isinstance(raw, str):
@@ -693,6 +761,8 @@ class MailboxStore:
         binary: str | None = None,
         summary_db: str | None = None,
         allow_unapproved: bool | None = None,
+        allow_rules: list[dict[str, Any]] | None = None,
+        clear_allow_rules: bool = False,
         dangerously_skip_permissions: bool | None = None,
         dnd: bool | None = None,
         dnd_ttl: float | None = None,
@@ -701,6 +771,11 @@ class MailboxStore:
     ) -> dict[str, Any]:
         if clear_session_id and session_id is not None:
             raise MailboxError("Cannot combine --session-id and --clear-session-id.")
+        if clear_allow_rules and allow_rules is not None:
+            raise MailboxError("Cannot combine --allow-rule-json and --clear-allow-rules.")
+        validated_allow_rules: list[dict[str, Any]] | None = None
+        if allow_rules is not None:
+            validated_allow_rules = [validate_allow_rule(r) for r in allow_rules]
         if dnd is False and (dnd_ttl is not None or dnd_reason is not None):
             raise MailboxError("Cannot combine --no-dnd with --dnd-ttl or --dnd-reason.")
         if dnd_ttl is not None:
@@ -759,6 +834,13 @@ class MailboxStore:
                 entry["summary_db"] = summary_db
             if allow_unapproved is not None:
                 entry["allow_unapproved"] = bool(allow_unapproved)
+            if clear_allow_rules:
+                entry.pop("allow_rules", None)
+            elif validated_allow_rules is not None:
+                if validated_allow_rules:
+                    entry["allow_rules"] = validated_allow_rules
+                else:
+                    entry.pop("allow_rules", None)
             if dangerously_skip_permissions is not None:
                 entry["dangerously_skip_permissions"] = bool(dangerously_skip_permissions)
             eff_dnd = dnd

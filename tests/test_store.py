@@ -825,5 +825,57 @@ def test_reclaim_skips_delivered_or_read_claims_but_reclaims_crashed_undelivered
     assert store.read_message("worker", m_delivered["id"], mark_read=False).get("last_error") is None
 
 
+def test_scoped_allow_rules_validation_and_matching(tmp_path: Path) -> None:
+    from aim_mailbox.store import is_envelope_approved, validate_allow_rule
+
+    store = MailboxStore(tmp_path / "mb")
+    rule = {
+        "from": "qa-bot",
+        "subject_prefix": "[QA-REPORT]",
+        "coalesce_key": "nightly-qa-worker",
+        "require_no_ack": True,
+    }
+    entry = store.register_agent("worker", driver="none", allow_rules=[rule])
+    assert entry["allow_rules"] == [rule]
+
+    # Exact match approves initial dispatch without operator_approved
+    m_ok = store.send_envelope(
+        from_agent="qa-bot",
+        to_agent="worker",
+        subject="[QA-REPORT] 2027-01-01 delta",
+        body="clean delta",
+        coalesce_key="nightly-qa-worker",
+        ack_required=False,
+        operator_approved=False,
+    )
+    assert is_envelope_approved(m_ok, entry) is True
+
+    # Any mismatch fails closed
+    m_wrong_sender = dict(m_ok, **{"from": "rogue-bot"})
+    m_wrong_subj = dict(m_ok, subject="[OTHER] sneaky")
+    m_wrong_ck = dict(m_ok, coalesce_key="other-key")
+    m_ack_req = dict(m_ok, ack_required=True)
+    assert is_envelope_approved(m_wrong_sender, entry) is False
+    assert is_envelope_approved(m_wrong_subj, entry) is False
+    assert is_envelope_approved(m_wrong_ck, entry) is False
+    assert is_envelope_approved(m_ack_req, entry) is False
+
+    # Validation rejects missing/wildcard from, unknown keys, non-bool require_no_ack
+    for bad in (
+        {"from": "*"},
+        {"subject_prefix": "[QA-REPORT]"},
+        {"from": "qa-bot", "unknown_key": 1},
+        {"from": "qa-bot", "require_no_ack": "yes"},
+    ):
+        with pytest.raises(MailboxError):
+            validate_allow_rule(bad)
+
+    # clear_allow_rules removes all scoped rules
+    cleared = store.register_agent("worker", clear_allow_rules=True)
+    assert "allow_rules" not in cleared
+    assert is_envelope_approved(m_ok, cleared) is False
+
+
+
 
 

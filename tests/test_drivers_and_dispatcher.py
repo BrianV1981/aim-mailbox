@@ -2853,6 +2853,72 @@ def test_tmux_busy_pane_deferral_with_live_watcher_and_narrow_pane_verify(tmp_pa
     assert s_narrow["failed"] == []
 
 
+def test_scoped_allow_rules_dispatch_and_grokbot_webhook_body_integrity(tmp_path: Path) -> None:
+    import hashlib
+    from aim_mailbox.drivers import build_grokbot_webhook_payload
+
+    store = MailboxStore(tmp_path / "mb")
+    ran_flag = tmp_path / "allow_rule_ran.txt"
+    store.register_agent(
+        "worker",
+        driver="command",
+        command=[
+            sys.executable,
+            "-c",
+            f"from pathlib import Path; Path({str(ran_flag)!r}).write_text('woken', encoding='utf-8')",
+        ],
+        allow_rules=[
+            {
+                "from": "qa-bot",
+                "subject_prefix": "[QA-REPORT]",
+                "coalesce_key": "nightly-qa",
+                "require_no_ack": True,
+            }
+        ],
+    )
+
+    # Non-matching unapproved message is deferred with OPERATOR_APPROVAL_REQUIRED
+    m_blocked = store.send_envelope(
+        from_agent="qa-bot",
+        to_agent="worker",
+        subject="[OTHER] unauthorized",
+        body="nope",
+        coalesce_key="nightly-qa",
+        ack_required=False,
+        operator_approved=False,
+    )
+    s_blocked = pulse_mailbox(store, agent_id="worker")
+    assert s_blocked["dispatched"] == []
+    assert any(d["message_id"] == m_blocked["id"] and d["reason"] == "OPERATOR_APPROVAL_REQUIRED" for d in s_blocked["deferred"])
+    assert not ran_flag.exists()
+
+    # Matching unapproved message wakes cleanly without operator_approved
+    m_allowed = store.send_envelope(
+        from_agent="qa-bot",
+        to_agent="worker",
+        subject="[QA-REPORT] daily summary",
+        body="all clear",
+        coalesce_key="nightly-qa",
+        ack_required=False,
+        operator_approved=False,
+    )
+    s_ok = pulse_mailbox(store, agent_id="worker")
+    assert len(s_ok["dispatched"]) == 1
+    assert s_ok["dispatched"][0]["message_ids"] == [m_allowed["id"]]
+    assert ran_flag.read_text(encoding="utf-8") == "woken"
+
+    # Grok Bot webhook payload includes bodies_complete + per-envelope body_bytes & body_sha256
+    body_txt = "Line 1\nHypochlorite -> hypocrite"
+    m_wh = store.send_envelope(from_agent="lead", to_agent="qa-bot", subject="Check", body=body_txt, operator_approved=True)
+    payload = build_grokbot_webhook_payload("qa-bot", [m_wh], store.root)
+    assert payload["bodies_complete"] is True
+    env0 = payload["envelopes"][0]
+    expected_bytes = body_txt.encode("utf-8")
+    assert env0["body_bytes"] == len(expected_bytes)
+    assert env0["body_sha256"] == hashlib.sha256(expected_bytes).hexdigest()
+
+
+
 
 
 
