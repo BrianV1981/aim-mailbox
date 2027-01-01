@@ -4,6 +4,9 @@ All notable changes to `aim-mailbox` are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- **Automated Release Checksums & Rich GitHub Release Notes (`.github/workflows/release.yml`, `#41`):** Updated the `github-release` job to generate and attach `SHA256SUMS.txt` (outside PyPI `dist/` upload) and populate full `pip install aim-mailbox`, quickstart (`amail register`, `amail agents --check`, `amail install-hooks`), checksum verification, and `CHANGELOG.md` release notes automatically on every `v*` tag push; retroactively updated the live `v0.3.6` GitHub Release.
+
 ### Added
 - **Scoped Sender Allow-Rules (`--allow-rule-json` / `--clear-allow-rules`, `#39`):** Added `validate_allow_rule()` and `is_envelope_approved()` (`src/aim_mailbox/store.py`) plus repeatable `--allow-rule-json` / `--clear-allow-rules` on `amail register` (`0` new CLI verbs) so recipient agents can pre-authorize narrow unattended bot lanes (`from`, optional `subject_prefix`, `coalesce_key`, and `require_no_ack`) without broad `--allow-unapproved` or bots self-asserting `--operator-approved`.
 - **Grok Bot Webhook Integrity Fields (`#39`):** Added per-envelope `body_bytes` and `body_sha256` plus top-level `bodies_complete: true` to `build_grokbot_webhook_payload()` (`src/aim_mailbox/drivers.py`) so cloud receivers can detect external webhook renderer clipping and fall back to `amail read`.

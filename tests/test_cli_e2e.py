@@ -1748,5 +1748,22 @@ def test_cli_bom_body_file_scoped_allow_rule_and_thread_capped_notice(tmp_path: 
     assert "allow_rules" not in json.loads(r_clr.stdout)
 
 
+def test_release_workflow_generates_checksums_and_install_notes() -> None:
+    rel_yml = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert "SHA256SUMS.txt" in rel_yml
+    assert "sha256sum *.whl *.tar.gz" in rel_yml
+    assert "pip install aim-mailbox==" in rel_yml
+    assert "amail register" in rel_yml
+    assert "amail agents --check" in rel_yml
+    assert "amail install-hooks" in rel_yml
+    assert "--notes-file release_notes.md" in rel_yml
+    # Ensure SHA256SUMS.txt is generated strictly inside github-release, never uploaded to PyPI
+    publish_idx = rel_yml.index("publish:")
+    gh_rel_idx = rel_yml.index("github-release:")
+    sums_idx = rel_yml.index("SHA256SUMS.txt")
+    assert publish_idx < gh_rel_idx < sums_idx
+
+
+
 
 

@@ -126,14 +126,78 @@ jobs:
           name: dist
           path: dist
 
+      - name: Generate SHA256SUMS.txt and release notes
+        run: |
+          (cd dist && sha256sum *.whl *.tar.gz) > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          python - <<'PY'
+          import os, pathlib, re
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          version = tag.lstrip("v")
+          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pat = re.compile(
+              rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              re.MULTILINE | re.DOTALL,
+          )
+          m = pat.search(changelog)
+          section_body = m.group(1).strip() if m else f"See [CHANGELOG.md](https://github.com/BrianV1981/aim-mailbox/blob/{tag}/CHANGELOG.md) for full details."
+
+          notes = f"""## aim-mailbox {tag} — A-Mail (`amail` / `aim-mail`)
+
+          Zero-daemon, zero-LLM, pure-Python 3.10+ stdlib (`0` runtime pip dependencies, `<= 15` CLI verbs) atomic JSON Maildir post office and cross-OS wake dispatcher (`Apache-2.0` + `NOTICE`).
+
+          ### Install from PyPI
+
+          ```bash
+          pip install aim-mailbox=={version}
+          # or isolated CLI install:
+          pipx install aim-mailbox
+          ```
+
+          Verify downloaded release artifacts against `SHA256SUMS.txt`:
+
+          ```bash
+          sha256sum -c SHA256SUMS.txt
+          ```
+
+          - **PyPI:** https://pypi.org/project/aim-mailbox/{version}/
+
+          ### Quickstart
+
+          ```bash
+          # 1. Register an agent workspace (auto-resolves live sessions via --cwd or --tmux-session)
+          amail register worker-a --driver tmux --tmux-session worker-a --cwd ~/my-project
+
+          # 2. Check live fleet presence, DND state, and queue counts
+          amail agents --check
+
+          # 3. Install optional <2ms turn-boundary hooks (agy, codex, grok, dsh, opencode, generic)
+          amail install-hooks --harness agy --agent worker-a
+
+          # 4. Send an operator-approved wake dispatch
+          amail send --from lead --to worker-a --body "Audit latest build" --operator-approved --wake
+          ```
+
+          ### Release Notes (`{tag}`)
+
+          {section_body}
+          """
+          # Dedent cleanly without corrupting indented code blocks
+          lines = notes.splitlines()
+          cleaned = [ln[10:] if ln.startswith("          ") else ln for ln in lines]
+          pathlib.Path("release_notes.md").write_text("\n".join(cleaned).strip() + "\n", encoding="utf-8")
+          PY
+
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+            gh release upload "$GITHUB_REF_NAME" dist/* SHA256SUMS.txt --clobber
+            gh release edit "$GITHUB_REF_NAME" --notes-file release_notes.md
           else
-            gh release create "$GITHUB_REF_NAME" dist/* \
+            gh release create "$GITHUB_REF_NAME" dist/* SHA256SUMS.txt \
               --title "$GITHUB_REF_NAME" \
-              --generate-notes
+              --notes-file release_notes.md
           fi
