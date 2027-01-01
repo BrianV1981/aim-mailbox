@@ -1,5 +1,11 @@
 # Memory Log
 
+## [2026-12-31] ingest | Published `aim-mailbox` `v0.3.6` to PyPI & GitHub Releases
+- Cut and published **`v0.3.6`** (`d1a1d6c`, tag `v0.3.6`):
+  - Aligned `VERSION`, `pyproject.toml`, `src/aim_mailbox/__init__.py` (`__version__`), `CHANGELOG.md` (`## [0.3.6] - 2026-12-31`), and `README.md` (`v0.3.6` on PyPI, `81-test` Linux/Windows CI, honest community E2E review note on `muse-cli` referencing `#30` / `#31`).
+  - `CI` (`53070657456`), `gitleaks` (`53070657480`), and `Release` (`53070688406`: `test`, `build` + `twine check` + clean-wheel smoke, OIDC PyPI `publish`, `github-release`) 100% GREEN.
+  - Verified live on PyPI (`https://pypi.org/project/aim-mailbox/0.3.6/`, `RELEASES: ['0.3.5', '0.3.6']`) and GitHub Releases (`https://github.com/BrianV1981/aim-mailbox/releases/tag/v0.3.6`, wheel + sdist attached); synced `/mnt/c/aim-mailbox` and local WSL2/Win11 `SKILL.md` roots (`~/aim-skill-library` left untouched due to pre-existing uncommitted local edits).
+
 ## [2026-12-31] ingest | Busy-Pane `tmux` Deferral & Narrow-Pane Queue Verification (`#38`) + Live Win11 Sidecar Reload
 - Closed `BrianV1981/aim-mailbox#38` (`13e8169`, `81/81` pytest) after forensic transcript inspection of a live mid-turn split-pane AGY CLI worker revealed two related `tmux` wake defects:
   1. **Busy-pane stale queued doorbells:** `dispatch_tmux()` pasted doorbells into actively mid-turn AGY CLI panes (`esc to cancel`, `Press up to edit queued messages`, or Braille spinner lines), buffering them in AGY's input queue; when the busy agent polled and ACKed mail mid-turn, AGY still popped the stale queued doorbell immediately after the agent's final update.
