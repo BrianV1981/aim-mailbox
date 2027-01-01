@@ -278,6 +278,7 @@ def _evaluate_wake_exit_code(
         "DSH_BRIDGE_UNAVAILABLE",
         "CODEX_DESKTOP_UNAVAILABLE",
         "WSL_TMUX_SESSION_OFFLINE",
+        "TMUX_SESSION_OFFLINE",
     )
     remote_skipped = [
         s
@@ -325,6 +326,12 @@ def _evaluate_wake_exit_code(
                 f"target agent '{target_agent}' WSL2 tmux session is not running "
                 f"({skip_reason}: {skip_detail or 'session offline'}); "
                 "start the WSL2 tmux session or pass --allow-deferred to queue until online"
+            )
+        elif skip_reason == "TMUX_SESSION_OFFLINE":
+            reason = (
+                f"target agent '{target_agent}' tmux session is not running "
+                f"({skip_reason}: {skip_detail or 'session offline'}); "
+                "start the tmux session or pass --allow-deferred to queue until online"
             )
         elif skip_reason == "HOST_MISMATCH":
             reason = (

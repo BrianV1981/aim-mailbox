@@ -9,6 +9,7 @@ All notable changes to `aim-mailbox` are documented in this file.
 - **Grok Bot Webhook Integrity Fields (`#39`):** Added per-envelope `body_bytes` and `body_sha256` plus top-level `bodies_complete: true` to `build_grokbot_webhook_payload()` (`src/aim_mailbox/drivers.py`) so cloud receivers can detect external webhook renderer clipping and fall back to `amail read`.
 
 ### Fixed
+- **Skip Offline POSIX `tmux` Sessions Pre-Claim (`TMUX_SESSION_OFFLINE`, `#40`):** Added zero-spawn-on-empty-queue pre-claim `tmux has-session` check to `check_driver_host_affinity()` on POSIX/WSL2 (`src/aim_mailbox/drivers.py`) and wired `TMUX_SESSION_OFFLINE` into `_evaluate_wake_exit_code()` (`src/aim_mailbox/cli.py`), matching Windows `WSL_TMUX_SESSION_OFFLINE` so running `amail watch` on Linux/WSL2 never burns `attempts` or quarantines queued mail for offline `tmux` sessions into `dead/`.
 - **PowerShell 5.1 UTF-8 BOM Support, `thread capped` Notice & Docs Alignment (`#39`):** Decoded `--body-file` / stdin with `utf-8-sig` (`src/aim_mailbox/cli.py`) to transparently strip Windows PowerShell 5.1 `Set-Content -Encoding UTF8` BOMs; added explicit `thread capped; start a new thread to continue` hint to `amail read` when `hop_count >= max_hops`; documented `--max-hops` collaboration threads, PowerShell 5.1 receiver guidance, Grok Bot narrow Custom rules, and unified driver-count wording in `README.md` and `SKILL.md`.
 
 ## [0.3.6] - 2026-12-31

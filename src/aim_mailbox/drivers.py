@@ -597,6 +597,26 @@ def check_driver_host_affinity(
                 "reason": "HOST_MISMATCH",
                 "detail": f"binary {explicit_bin!r} is a Windows path on POSIX host",
             }
+        if store is not None:
+            aid_raw = str(agent_cfg.get("agent_id") or "").strip()
+            if aid_raw:
+                q_counts = store.count_box_states(aid_raw)
+                if q_counts["unread"] == 0:
+                    return None
+            tmux_prefix, _ = _resolve_tmux_prefix(explicit_bin, host_os=eff_os)
+            raw_sess = str(agent_cfg.get("tmux_session") or aid_raw).strip().lstrip("=")
+            clean_sess = raw_sess.split(":", 1)[0]
+            if tmux_prefix and clean_sess:
+                try:
+                    chk_sess = _run_capture([*tmux_prefix, "has-session", "-t", f"={clean_sess}"], timeout=5.0)
+                    sess_live = chk_sess.returncode == 0
+                except (OSError, subprocess.SubprocessError):
+                    sess_live = False
+                if not sess_live:
+                    return {
+                        "reason": "TMUX_SESSION_OFFLINE",
+                        "detail": f"tmux session '{clean_sess}' is not running",
+                    }
         return None
 
     if driver == "codex-desktop":

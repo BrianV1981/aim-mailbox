@@ -2918,6 +2918,54 @@ def test_scoped_allow_rules_dispatch_and_grokbot_webhook_body_integrity(tmp_path
     assert env0["body_sha256"] == hashlib.sha256(expected_bytes).hexdigest()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX pre-claim offline tmux guard test")
+def test_posix_tmux_session_offline_preclaim_skip_preserves_zero_attempts(tmp_path: Path) -> None:
+    from aim_mailbox.cli import _evaluate_wake_exit_code
+
+    calls_log = tmp_path / "offline_tmux.jsonl"
+    fake_tmux = _make_fake_cli(
+        tmp_path,
+        "fake_tmux_offline",
+        (
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            f"log_p = Path({str(calls_log)!r})\n"
+            "args = sys.argv[1:]\n"
+            "with log_p.open('a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps(args) + '\\n')\n"
+            "if args[:2] == ['has-session', '-t']:\n"
+            "    sys.exit(1)\n"
+            "sys.exit(0)\n"
+        ),
+    )
+    store = MailboxStore(tmp_path / "mb")
+    store.register_agent("idle-offline", driver="tmux", binary=str(fake_tmux), tmux_session="idle-offline")
+    store.register_agent("queued-offline", driver="tmux", binary=str(fake_tmux), tmux_session="queued-offline")
+    m = store.send_envelope(from_agent="cron", to_agent="queued-offline", body="wait until online", operator_approved=True)
+
+    # 4 sweeps must skip queued-offline pre-claim with 0 attempts burned, 0 dead/, and 0 calls for idle-offline
+    for _ in range(4):
+        summary = pulse_mailbox(store)
+        assert summary["dispatched"] == []
+        assert summary["failed"] == []
+        assert summary["quarantined"] == []
+        assert any(s["agent_id"] == "queued-offline" and s["reason"] == "TMUX_SESSION_OFFLINE" for s in summary["skipped"])
+
+    unread = store.list_inbox("queued-offline", state="unread")
+    assert len(unread) == 1
+    assert unread[0]["id"] == m["id"]
+    assert unread[0]["attempts"] == 0
+    assert store.list_inbox("queued-offline", state="dead") == []
+
+    logged = [json.loads(ln) for ln in calls_log.read_text(encoding="utf-8").splitlines()]
+    assert all("idle-offline" not in " ".join(row) for row in logged)
+
+    # Fail-closed rc=2 unless --allow-deferred
+    assert _evaluate_wake_exit_code(summary, "queued-offline", allow_deferred=False) == 2
+    assert _evaluate_wake_exit_code(summary, "queued-offline", allow_deferred=True) == 0
+
+
+
 
 
 
