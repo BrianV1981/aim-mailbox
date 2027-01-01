@@ -1,5 +1,12 @@
 # Memory Log
 
+## [2027-01-01] ingest | Scoped Allow-Rules, BOM-Safe `--body-file`, Webhook Integrity Hashes & Thread-Cap Notice (`#39`)
+- Closed `BrianV1981/aim-mailbox#39` (`50be8ab`, `84/84` pytest) incorporating all 5 actionable improvements from the first live `grokbot-webhook` PowerShell 5.1 round-trip with `project-qa`:
+  - **Scoped sender `allow_rules` (`store.py`, `dispatcher.py`, `cli.py`):** Added `validate_allow_rule()`, `is_envelope_approved()`, and repeatable `--allow-rule-json` / `--clear-allow-rules` on `amail register` (`0` new subcommands) so recipient agents can authorize narrow unattended bot lanes (`from`, optional `subject_prefix`, `coalesce_key`, `require_no_ack`) without broad `--allow-unapproved` or bots self-asserting `--operator-approved`. Configured the live scoped `[QA-REPORT]` allow-rule on `aim-grammar` for `project-qa`.
+  - **PowerShell 5.1 UTF-8 BOM stripping (`cli.py`):** Decoded `--body-file` / stdin with `utf-8-sig` (strict UTF-8 validation preserved) so PowerShell 5.1 `Set-Content -Encoding UTF8` files work seamlessly.
+  - **Grok Bot webhook integrity fields (`drivers.py`):** Added `bodies_complete: true` plus per-envelope `body_bytes` and `body_sha256` to `build_grokbot_webhook_payload()`.
+  - **`thread capped` notice & docs (`cli.py`, `README.md`, `SKILL.md`):** Added `— thread capped; start a new thread to continue` on `amail read` when `hop_count >= max_hops`, documented `--max-hops` collaboration threads, PowerShell 5.1 receiver guidance, Grok Bot narrow Custom rules, and unified driver-count wording (`13` drivers: `12` native wake + passive `none`).
+
 ## [2026-12-31] ingest | Published `aim-mailbox` `v0.3.6` to PyPI & GitHub Releases
 - Cut and published **`v0.3.6`** (`d1a1d6c`, tag `v0.3.6`):
   - Aligned `VERSION`, `pyproject.toml`, `src/aim_mailbox/__init__.py` (`__version__`), `CHANGELOG.md` (`## [0.3.6] - 2026-12-31`), and `README.md` (`v0.3.6` on PyPI, `81-test` Linux/Windows CI, honest community E2E review note on `muse-cli` referencing `#30` / `#31`).
