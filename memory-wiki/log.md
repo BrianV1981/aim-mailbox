@@ -1,5 +1,11 @@
 # Memory Log
 
+## [2027-01-01] ingest | Pre-Claim Offline POSIX `tmux` Guard (`#40`) & Live WSL-Side `amail watch` for `project-qa` ↔ `aim-grammar`
+- Closed `BrianV1981/aim-mailbox#40` (`3617c27`, `85/85` pytest) caught during live `project-qa` (Grok Bot) ↔ `aim-grammar` bring-up:
+  - **Root cause:** While Windows had pre-claim `WSL_TMUX_SESSION_OFFLINE` (`#25`), POSIX/WSL2 `check_driver_host_affinity()` lacked a matching pre-claim `tmux has-session` guard, meaning a WSL-side `amail watch` would burn 3 attempts and falsely dead-letter unread mail queued for offline `tmux` sessions.
+  - **Fix (`3617c27`):** Added zero-spawn-on-empty-queue pre-claim `TMUX_SESSION_OFFLINE` skip for POSIX `driver=tmux` in `drivers.py` and wired it into `cli.py` `_evaluate_wake_exit_code()` (fail-closed `rc=2` unless `--allow-deferred`); added TDD verifying `0` attempts burned across repeated sweeps and `0` subprocess spawns for empty-inbox agents.
+  - **Live Fleet Bring-Up:** Pulsed `aim-grammar` to deliver `project-qa`'s `20270101T090834819977Z_1ea01484` QA brief (`max_hops=6`), launched detached WSL-side `amail watch --interval 2` in `tmux` session `aim-mailbox-watch` (`locks/_watch_heartbeat.json`, bypassing wedged Windows `wsl.exe` ingress cleanly), and verified offline `tmux` unread envelopes remained untouched (`attempts=0`).
+
 ## [2027-01-01] ingest | Scoped Allow-Rules, BOM-Safe `--body-file`, Webhook Integrity Hashes & Thread-Cap Notice (`#39`)
 - Closed `BrianV1981/aim-mailbox#39` (`50be8ab`, `84/84` pytest) incorporating all 5 actionable improvements from the first live `grokbot-webhook` PowerShell 5.1 round-trip with `project-qa`:
   - **Scoped sender `allow_rules` (`store.py`, `dispatcher.py`, `cli.py`):** Added `validate_allow_rule()`, `is_envelope_approved()`, and repeatable `--allow-rule-json` / `--clear-allow-rules` on `amail register` (`0` new subcommands) so recipient agents can authorize narrow unattended bot lanes (`from`, optional `subject_prefix`, `coalesce_key`, `require_no_ack`) without broad `--allow-unapproved` or bots self-asserting `--operator-approved`. Configured the live scoped `[QA-REPORT]` allow-rule on `aim-grammar` for `project-qa`.
