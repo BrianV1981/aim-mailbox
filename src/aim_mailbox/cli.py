@@ -453,7 +453,7 @@ def cmd_read(args: argparse.Namespace) -> int:
         return 0
     hop_count = int(msg.get("hop_count", 0))
     max_hops = int(msg.get("max_hops", 1))
-    hop_suffix = " — thread capped; start a new thread to continue" if hop_count >= max_hops else ""
+    hop_suffix = "; thread capped, start a new thread to continue" if hop_count >= max_hops else ""
     lines = [
         f"ID:        {msg['id']} [{msg['state'].upper()}]",
         f"Thread:    {msg['thread_id']} (hop {hop_count}/{max_hops}{hop_suffix})",

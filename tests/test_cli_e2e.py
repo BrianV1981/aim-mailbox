@@ -1740,7 +1740,7 @@ def test_cli_bom_body_file_scoped_allow_rule_and_thread_capped_notice(tmp_path: 
 
     r_read1 = _run_cli("read", "lead", m1["id"], "--mailbox-dir", mb)
     assert r_read1.returncode == 0
-    assert "(hop 1/1 — thread capped; start a new thread to continue)" in r_read1.stdout
+    assert "(hop 1/1; thread capped, start a new thread to continue)" in r_read1.stdout
 
     # 3. --clear-allow-rules clears rules via CLI
     r_clr = _run_cli("register", "worker", "--clear-allow-rules", "--mailbox-dir", mb, "--json")
