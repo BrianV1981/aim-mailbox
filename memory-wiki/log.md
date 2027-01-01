@@ -1,5 +1,10 @@
 # Memory Log
 
+## [2027-01-01] ingest | Release Audit Fix (`#41`): Rich `v0.3.6` Release Body, `SHA256SUMS.txt` & Automated `release.yml` Template
+- Closed `BrianV1981/aim-mailbox#41` (`f3803ee`, `86/86` pytest) dispatched by `aim-ecosystem` (`20270101T120947702976Z_ed3d323d`):
+  - Replaced the 85-char stub on live GitHub Release `v0.3.6` with full `pip install aim-mailbox==0.3.6` / `pipx`, `sha256sum -c SHA256SUMS.txt`, Quickstart (`amail register`, `amail agents --check`, `amail install-hooks`, `amail send`), and `v0.3.6` highlights (`2,740` chars), and uploaded verified `SHA256SUMS.txt` (`3/3` assets: `.whl`, `.tar.gz`, `SHA256SUMS.txt`).
+  - Hardened `.github/workflows/release.yml` `github-release` job (strictly after PyPI `publish`) to auto-generate `SHA256SUMS.txt` and full install/quickstart + `CHANGELOG.md` notes on every future `v*` tag (`v0.3.7+`); added regression test in `tests/test_cli_e2e.py`.
+
 ## [2027-01-01] ingest | Pre-Claim Offline POSIX `tmux` Guard (`#40`) & Live WSL-Side `amail watch` for `project-qa` ↔ `aim-grammar`
 - Closed `BrianV1981/aim-mailbox#40` (`3617c27`, `85/85` pytest) caught during live `project-qa` (Grok Bot) ↔ `aim-grammar` bring-up:
   - **Root cause:** While Windows had pre-claim `WSL_TMUX_SESSION_OFFLINE` (`#25`), POSIX/WSL2 `check_driver_host_affinity()` lacked a matching pre-claim `tmux has-session` guard, meaning a WSL-side `amail watch` would burn 3 attempts and falsely dead-letter unread mail queued for offline `tmux` sessions.
