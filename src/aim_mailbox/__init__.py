@@ -5,7 +5,7 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-__version__ = "0.3.5"
+__version__ = "0.3.6"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "DRIVER_NAMES": (".drivers", "DRIVER_NAMES"),
