@@ -32,7 +32,7 @@ Using a **Maildir JSON layout** eliminates shared file locks completely:
 ### Atomic State Transitions (`os.replace`)
 1. **Write (`send`):** Sender writes full JSON to `boxes/<to>/tmp/.tmp_<id>.json_<hex8>`, fsyncs, and atomically renames via `os.replace()` into `boxes/<to>/unread/<YYYYMMDDTHHMMSSffffffZ>_<hex8>.json`. Readers never observe half-written files.
 2. **Claim (`pulse` / `read`):** Dispatcher or recipient atomically stages `unread/<msg>.json` → `tmp/.claim_<msg>_<hex8>.json`, mutates `attempts`/`claimed_at`, writes complete JSON to `claimed/<msg>.json`, and removes the stage file. If two processes race, exactly one wins `os.replace()`; the loser gets `FileNotFoundError` and skips cleanly.
-3. **Complete (`ack`) or Quarantine (`dead`):** Atomically staged via `tmp/.stage_*` and written to `done/` (recording `acked_at` and `delivery` receipt) or `dead/` (if `hop_count > max_hops` or max retries exceeded).
+3. **Complete (`ack`) or Quarantine (`dead`):** Atomically staged via `tmp/.stage_*` and written to `done/` (recording `acked_at` and `delivery` receipt) or `dead/` (if `hop_count > max_hops` or max retries exceeded). Note (`#37`): `reclaim_expired_claims()` (`lease_seconds=900.0`) only reclaims **undelivered** claims orphaned by a crashed dispatcher — it skips any `claimed/` envelope whose `delivery.status == "DELIVERED"` or that has `read_at` stamped by `read_message()`, preventing duplicate ghost doorbells and false `dead/` quarantines during >15-minute async turns.
 
 ---
 
@@ -73,6 +73,7 @@ Maps human/agent-friendly logical names (`aim-joshua`, `aim-auditor`, `copy-cat`
 - `cwd`: Target project workspace root (auto-resolves latest top-level session for Antigravity, DSH, Codex Desktop, and Muse Code CLI when `session_id` is omitted)
 - `session_id`: Optional pinned conversation/session UUID (cleared via `--clear-session-id`)
 - `dnd`, `dnd_until`, `dnd_reason`: Optional mechanical Do-Not-Disturb wake guard (`amail register <agent> --dnd [--dnd-ttl <sec>] [--dnd-reason "..."]`, `v0.3.1`) that defers wakes (`DND_ACTIVE`, `attempts=0`) and fails closed (`rc=2`) on `send --wake` unless `--allow-deferred`
+- `allow_rules`: Optional list of scoped initial-dispatch rules (`amail register <agent> --allow-rule-json '{"from":"<bot>","subject_prefix":"[...]","coalesce_key":"...","require_no_ack":true}'`, `--clear-allow-rules`, `#39`) evaluated by `is_envelope_approved()` so recurring unattended bot lanes can wake a specific recipient without broad `--allow-unapproved` or bots self-asserting `--operator-approved`
 - `tmux_session` / `http_url` / `webhook_key`: Optional driver-specific endpoint metadata (`grokbot-webhook` uses the routine webhook URL + Bearer key; `webhook_key` is stored `0600` and redacted in CLI JSON output)
 
 ---
